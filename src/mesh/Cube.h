@@ -2,7 +2,7 @@
 
 #include <vector>
 
-#include "core.h"
+#include "GL.h"
 
 class Cube {
 private:

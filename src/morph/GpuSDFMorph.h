@@ -1,5 +1,5 @@
 #pragma once
-#include "core.h"
+#include "GL.h"
 #include "SDFMorph.h"
 
 // GPU version of SDFMorph::Extract + drawing (needs OpenGL 4.3).

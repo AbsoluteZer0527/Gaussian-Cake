@@ -1,6 +1,7 @@
 #pragma once
-#include "core.h"
+#include "GL.h"
 #include "MeshData.h"
+#include "TextureCache.h"
 #include <unordered_map>
 #include <vector>
 

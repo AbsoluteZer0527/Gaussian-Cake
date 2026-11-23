@@ -1,5 +1,15 @@
 # Gaussian Cake
 
+## Update 11/22/26 Projects and Godot export
+
+Use the **Project & Export** window to save your work or send a morph to Godot:
+
+- **Project:** save or load an editable `.gcproject` file.
+- **GLB:** select a timeline step, choose a file, and click **Export GLB**.
+
+Export supports one shared-topology step and keeps the starting appearance.
+See the [project and export guide](docs/PROJECTS_AND_EXPORT.md) for the Godot
+example, command-line tools, and export limits.
 
 ## Update 11/1/26
 ### Model Morphing: Shared Topology & Gaussian Splatting
@@ -48,7 +58,7 @@ And if you have ever heard of this website: https://obamify.com/, it shares a si
 ## What it does
 This is an experimental graphic project that mainly serves the purpose of applying the math concept of Optimal Transport into an actual computer animation pipeline.
 
-A low-level C++ OpenGL program that takes in **any .obj imported models** : A and B. Once you click "Bake It!", the program shows either (1) a **smooth animation of the model morphing from A to B**, or (2) transport animation of a **Gaussian distribution sampling from A to B**(any shape to any shape: the default blob, a mesh, or a .ply capture; pick **Greedy**, **Gaussian** or **Gaussian Mixture** transport under Advanced). This is a particle system animation project that showcases the concept of optimal transport in two ways: GreedyDiscrete OT for the mesh and Gaussian OT for the distribution.
+A low-level C++ OpenGL program that takes in **any .obj imported models** : A and B. Once you click "Bake", the program shows either (1) a **smooth animation of the model morphing from A to B**, or (2) transport animation of a **Gaussian distribution sampling from A to B**(any shape to any shape: the default blob, a mesh, or a .ply capture; pick **Greedy**, **Gaussian** or **Gaussian Mixture** transport under Advanced). This is a particle system animation project that showcases the concept of optimal transport in two ways: GreedyDiscrete OT for the mesh and Gaussian OT for the distribution.
 
 The **Greedy discrete optimal transport** is a simple approximation for the surface points that allows the model to go from A to B (mesh-mesh transport).
 
@@ -125,9 +135,9 @@ In Topology and Splats modes, the **Animation** window on the right lets you dir
 
   While a tool is on, the shape shows the timing from orange (first) to blue (last).
 
-Two closed shapes without holes are matched **through a sphere** (Settings → Advanced → Fold-free matching): both surfaces are flowed onto a sphere (conformalized mean-curvature flow), lined up, and every template vertex is carried onto the target from there, so the template can't fold over itself (visible folds on bunny → head: 345 → 14). Up to 3 pins are honoured exactly by a Möbius map of the sphere, still without folds.
+Two closed shapes without holes are matched **through a sphere** (Settings → Surface match): both surfaces are flowed onto a sphere (conformalized mean-curvature flow), lined up, and every template vertex is carried onto the target from there, so the template can't fold over itself (visible folds on bunny → head: 345 → 14). Up to 3 pins are honoured exactly by a Möbius map of the sphere, still without folds.
 
-Shared-topology steps use **rigid in-betweens** by default (Settings → Advanced): each triangle turns and stretches on its way rather than moving in a straight line, so parts that rotate keep their size instead of collapsing mid-morph (about 0.5 ms per frame on the CPU for the bunny).
+Shared-topology steps use **rigid in-betweens** by default (Settings → Rigid motion): each triangle turns and stretches on its way rather than moving in a straight line, so parts that rotate keep their size instead of collapsing mid-morph (about 0.5 ms per frame on the CPU for the bunny).
 
 Wave, brush, bounce and pins need a step whose two shapes share one mesh. Steps that change topology (Piecewise/SDF) follow the Lead curve only.
 

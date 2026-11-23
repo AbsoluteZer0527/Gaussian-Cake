@@ -5,6 +5,11 @@
 #include "SurfaceQuery.h"
 #include <vector>
 
+struct MorphPaint {
+    std::vector<glm::vec3> points;
+    std::vector<float> values;
+};
+
 // The Morph Director's per-point state: when each point leaves (the wave
 // from an origin, plus paint), and where it is this frame (curves, springs).
 //
@@ -57,6 +62,8 @@ public:
     void Paint(const glm::vec3& center, float sign);
     void ClearPaint();
     bool HasPaint() const { return hasPaint; }
+    MorphPaint CapturePaint(int segment) const;
+    void RestorePaint(int segment, const MorphPaint& saved);
 
     const std::vector<float>& Delay() const { return delay; }
     // Bumped whenever the delays change (renderers that keep a copy re-upload).

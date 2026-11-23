@@ -297,6 +297,34 @@ static int RunUiTest(GLFWwindow* window) {
         report("tool button", found && Window::director.tool == MorphDirector::Tool::TimingBrush,
                "tool " + std::to_string((int)Window::director.tool));
     }
+    // Project adapters preserve authored data and leave the scene intact on failure.
+    {
+        Window::director.Bind({glm::vec3(0), glm::vec3(0.1f,0,0)}, 0.1f, 0);
+        Window::director.Paint(glm::vec3(0), -1);
+        Window::director.hasOrigin = true;
+        Window::director.origin = glm::vec3(0.2f, 0.3f, 0.4f);
+        float duration = tl.segs[0].duration;
+        Window::autoQuality = false;
+        Window::sampleCount = 1234;
+        auto curve = tl.segs[0].style.early;
+        auto paint = Window::director.CapturePaint(0);
+        std::string error;
+        bool saved = Window::SaveMorphProject("ui_test.gcproject", error);
+        report("save project", saved, error);
+        if (saved) {
+            tl.segs[0].duration = 99;
+            Window::director.origin = glm::vec3(0);
+            bool loaded = Window::LoadMorphProject("ui_test.gcproject", error);
+            bool paintRestored = Window::director.CapturePaint(0).values == paint.values;
+            Frame(window); // Automatic quality must not replace the restored settings.
+            report("load project", loaded && tl.segs[0].duration == duration && tl.segs[0].style.early == curve &&
+                Window::sampleCount == 1234 && !Window::autoQuality &&
+                Window::director.origin == glm::vec3(0.2f,0.3f,0.4f) &&
+                paintRestored, error);
+            bool rejected = !Window::LoadMorphProject("missing_project.gcproject", error);
+            report("failed load preserves project", rejected && tl.segs[0].duration == duration, error);
+        }
+    }
     std::cout << "[UiTest] " << (failed ? std::to_string(failed) + " failed" : "all passed") << "\n";
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

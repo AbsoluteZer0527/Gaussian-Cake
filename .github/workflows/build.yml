@@ -5,6 +5,21 @@ on:
   pull_request:
 
 jobs:
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure without graphics dependencies
+        run: cmake -B build -DGC_BUILD_APP=OFF -DCMAKE_BUILD_TYPE=Release
+      - name: Build headless libraries and exporter
+        run: cmake --build build --config Release --parallel
+      - name: Core and export tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
   build:
     strategy:
       fail-fast: false

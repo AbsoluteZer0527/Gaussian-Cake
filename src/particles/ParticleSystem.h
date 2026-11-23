@@ -1,5 +1,5 @@
 #pragma once
-#include "core.h"
+#include "GL.h"
 #include <vector>
 #include "Particle.h"
 #include "Gaussian.h"

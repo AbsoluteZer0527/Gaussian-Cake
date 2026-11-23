@@ -1,6 +1,6 @@
 #pragma once
 #include "MorphCurve.h"
-#include "core.h"
+#include "GL.h"
 #include "Splat.h"
 #include "GpuTimer.h"
 #include <vector>

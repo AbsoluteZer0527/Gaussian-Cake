@@ -37,3 +37,8 @@ build/
 .vs/
 # 3DGS captures are large; see README for where to get them
 meshes/*.ply
+
+# Generated Godot preview assets and editor/import caches
+examples/godot/.godot/
+examples/godot/morph.glb
+examples/godot/morph.glb.import

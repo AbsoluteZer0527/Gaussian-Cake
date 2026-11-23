@@ -1,5 +1,5 @@
 #pragma once
-#include "core.h"
+#include "GL.h"
 
 // Measures how long a block of GPU work takes, without stalling.
 //

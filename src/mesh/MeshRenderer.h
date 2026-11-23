@@ -1,5 +1,5 @@
 #pragma once
-#include "core.h"
+#include "GL.h"
 #include <vector>
 
 // Renders a deforming triangle mesh via a modern VAO/VBO/EBO pipeline.

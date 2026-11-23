@@ -1,27 +1,27 @@
 cmake_minimum_required(VERSION 3.16)
+project(menv LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
-project(menv)
+option(GC_BUILD_APP "Build the GLFW/OpenGL desktop editor" ON)
+option(GC_BUILD_TESTS "Build headless tests" ON)
+find_package(Threads REQUIRED)
 
-# Our code lives in src/<module>/, each header next to its .cpp:
-#   app        window, GUI, camera, entry point, performance model
-#   core       OpenGL setup, shaders, GPU timers, threading helpers
-#   io         .obj / .glb / .gltf meshes (with materials and textures), .ply splat captures
-#   mesh       topology, sampling, closest-point queries, template fitting, drawing
-#   transport  Gaussians, Gaussian mixtures, optimal transport, the morph timeline
-#   morph      signed-distance-field morph (CPU and GPU)
-#   splats     Gaussian splats: generation and rendering
-#   particles  the particle system
-#   director   Morph Director: timing curves, styles, springs, picking, the shape timeline
-# Third-party code: external/ (headers, imgui, Windows GLFW), third_party/glad, see below.
-set(MODULES app core io mesh transport morph splats particles director)
+add_library(gc_settings INTERFACE)
+target_compile_features(gc_settings INTERFACE cxx_std_17)
+target_include_directories(gc_settings INTERFACE external external/Eigen third_party)
+foreach(module core io mesh transport morph splats particles director)
+    target_include_directories(gc_settings INTERFACE src/${module})
+endforeach()
+target_compile_definitions(gc_settings INTERFACE GLM_ENABLE_EXPERIMENTAL _USE_MATH_DEFINES NOMINMAX)
+if(MSVC)
+    target_compile_options(gc_settings INTERFACE /bigobj /utf-8)
+endif()
+target_link_libraries(gc_settings INTERFACE Threads::Threads)
 
-set(
-    SOURCES
-    src/app/main.cpp
-    src/app/Window.cpp
-    src/app/Camera.cpp
-    src/app/PerfModel.cpp
-    src/core/Shader.cpp
+# CPU math, geometry, source loaders, baking and playback. No graphics/UI dependencies.
+add_library(gc_core STATIC
     src/io/OBJLoader.cpp
     src/io/PlyLoader.cpp
     src/io/MeshData.cpp
@@ -32,120 +32,113 @@ set(
     src/mesh/MeshSampler.cpp
     src/mesh/SurfaceQuery.cpp
     src/mesh/SurfaceColor.cpp
-    src/mesh/TexturedMeshRenderer.cpp
     src/mesh/MeshFitter.cpp
     src/mesh/Laplacian.cpp
     src/mesh/SphereMap.cpp
-    src/mesh/MeshRenderer.cpp
     src/transport/Gaussian.cpp
     src/transport/GaussianMixture.cpp
     src/transport/OptimalTransport.cpp
     src/transport/TransportAnimator.cpp
     src/morph/SDFMorph.cpp
-    src/morph/GpuSDFMorph.cpp
     src/morph/PiecewiseMorph.cpp
     src/morph/RigidInterp.cpp
     src/splats/SplatGenerator.cpp
-    src/splats/SplatRenderer.cpp
     src/splats/SplatHeat.cpp
-    src/mesh/MorphTexturedRenderer.cpp
     src/particles/Particle.cpp
-    src/particles/ParticleSystem.cpp
     src/director/MorphCurve.cpp
     src/director/MorphStyle.cpp
     src/director/MorphSpring.cpp
     src/director/MorphTimeline.cpp
     src/director/MorphDirector.cpp
     src/director/Picking.cpp
-    src/director/DirectorWidgets.cpp
+    src/mesh/CornerUV.cpp
+    src/morph/MorphBake.cpp
+    src/morph/MorphPlayback.cpp
 )
+target_link_libraries(gc_core PUBLIC gc_settings)
+add_library(gc_io STATIC src/io/Project.cpp src/io/GlbExporter.cpp src/io/AtomicFile.cpp)
+target_link_libraries(gc_io PUBLIC gc_core)
+add_executable(gc_cli src/cli/main.cpp)
+target_link_libraries(gc_cli PRIVATE gc_io)
 
-# ---- Third-party code ----
-# external/: header-only libraries and imgui. third_party/glad: the OpenGL loader.
-# GLFW: the prebuilt external/lib/glfw3.lib with MSVC; elsewhere an installed
-# one (GC_SYSTEM_GLFW=ON) or 3.3.8 (the version of external/GLFW) built from source.
-find_package(OpenGL REQUIRED)
-find_package(Threads REQUIRED)
+if(GC_BUILD_APP)
+    find_package(OpenGL REQUIRED)
+    add_library(glad STATIC third_party/glad/src/gl.c)
+    target_include_directories(glad PUBLIC third_party/glad/include)
+    option(GC_SYSTEM_GLFW "Use an installed GLFW (find_package) instead of downloading it" OFF)
+    if(MSVC AND EXISTS "${PROJECT_SOURCE_DIR}/external/lib/glfw3.lib")
+        add_library(glfw STATIC IMPORTED)
+        set_target_properties(glfw PROPERTIES
+            IMPORTED_LOCATION "${PROJECT_SOURCE_DIR}/external/lib/glfw3.lib"
+            INTERFACE_INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/external")
+    elseif(GC_SYSTEM_GLFW)
+        find_package(glfw3 3.3 REQUIRED)
+    else()
+        include(FetchContent)
+        set(GLFW_BUILD_DOCS     OFF CACHE BOOL "" FORCE)
+        set(GLFW_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
+        set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(GLFW_INSTALL        OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(glfw
+            GIT_REPOSITORY https://github.com/glfw/glfw.git
+            GIT_TAG        3.3.8
+            GIT_SHALLOW    TRUE)
+        FetchContent_MakeAvailable(glfw)
+    endif()
 
-add_library(glad STATIC third_party/glad/src/gl.c)
-target_include_directories(glad PUBLIC third_party/glad/include)
+    set(IMGUI_DIR ${PROJECT_SOURCE_DIR}/external/imgui)
+    set(
+        IMGUI_SOURCES
+        ${IMGUI_DIR}/imgui.cpp
+        ${IMGUI_DIR}/imgui_demo.cpp
+        ${IMGUI_DIR}/imgui_draw.cpp
+        ${IMGUI_DIR}/imgui_tables.cpp
+        ${IMGUI_DIR}/imgui_widgets.cpp
+        ${IMGUI_DIR}/imgui_impl_glfw.cpp
+        ${IMGUI_DIR}/imgui_impl_opengl3.cpp
+    )
 
-option(GC_SYSTEM_GLFW "Use an installed GLFW (find_package) instead of downloading it" OFF)
-if(MSVC AND EXISTS "${PROJECT_SOURCE_DIR}/external/lib/glfw3.lib")
-    add_library(glfw STATIC IMPORTED)
-    set_target_properties(glfw PROPERTIES
-        IMPORTED_LOCATION "${PROJECT_SOURCE_DIR}/external/lib/glfw3.lib"
-        INTERFACE_INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/external")
-elseif(GC_SYSTEM_GLFW)
-    find_package(glfw3 3.3 REQUIRED)
-else()
-    include(FetchContent)
-    set(GLFW_BUILD_DOCS     OFF CACHE BOOL "" FORCE)
-    set(GLFW_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
-    set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-    set(GLFW_INSTALL        OFF CACHE BOOL "" FORCE)
-    FetchContent_Declare(glfw
-        GIT_REPOSITORY https://github.com/glfw/glfw.git
-        GIT_TAG        3.3.8
-        GIT_SHALLOW    TRUE)
-    FetchContent_MakeAvailable(glfw)
+
+    add_library(gc_gl STATIC
+        src/core/Shader.cpp
+        src/core/TextureCache.cpp
+        src/mesh/TexturedMeshRenderer.cpp
+        src/mesh/MeshRenderer.cpp
+        src/mesh/MorphTexturedRenderer.cpp
+        src/morph/GpuSDFMorph.cpp
+        src/splats/SplatRenderer.cpp
+        src/particles/ParticleSystem.cpp
+    )
+    target_link_libraries(gc_gl PUBLIC gc_core glad glfw OpenGL::GL ${CMAKE_DL_LIBS})
+    add_executable(menv
+        src/app/main.cpp
+        src/app/Window.cpp
+        src/app/Camera.cpp
+        src/app/PerfModel.cpp
+        src/director/DirectorWidgets.cpp
+        ${IMGUI_SOURCES}
+    )
+    target_include_directories(menv PRIVATE src/app ${IMGUI_DIR})
+    target_link_libraries(menv PRIVATE gc_gl gc_io)
+    add_custom_target(CopyShaders ALL COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${PROJECT_SOURCE_DIR}/shaders" "${CMAKE_BINARY_DIR}/shaders")
+    add_dependencies(menv CopyShaders)
 endif()
-
-set(IMGUI_DIR ${PROJECT_SOURCE_DIR}/external/imgui)
-set(
-    IMGUI_SOURCES
-    ${IMGUI_DIR}/imgui.cpp
-    ${IMGUI_DIR}/imgui_demo.cpp
-    ${IMGUI_DIR}/imgui_draw.cpp
-    ${IMGUI_DIR}/imgui_tables.cpp
-    ${IMGUI_DIR}/imgui_widgets.cpp
-    ${IMGUI_DIR}/imgui_impl_glfw.cpp
-    ${IMGUI_DIR}/imgui_impl_opengl3.cpp
-)
-
-# Headers too, so Visual Studio lists them, grouped by folder as on disk
-file(GLOB HEADERS src/*/*.h)
-source_group(TREE ${PROJECT_SOURCE_DIR}/src FILES ${SOURCES} ${HEADERS})
-
-# Settings shared by the app and the tests
-add_library(gc_settings INTERFACE)
-target_compile_features(gc_settings INTERFACE cxx_std_17)
-# Every module folder is on the include path, so "#include \"Window.h\"" works anywhere
-target_include_directories(gc_settings INTERFACE external external/Eigen ${IMGUI_DIR})
-foreach(module ${MODULES})
-    target_include_directories(gc_settings INTERFACE src/${module})
-endforeach()
-target_compile_definitions(gc_settings INTERFACE GLM_ENABLE_EXPERIMENTAL _USE_MATH_DEFINES NOMINMAX)
-if(MSVC)
-    target_compile_options(gc_settings INTERFACE /bigobj /utf-8)
-endif()
-target_link_libraries(gc_settings INTERFACE glad glfw OpenGL::GL Threads::Threads ${CMAKE_DL_LIBS})
-
-add_executable(${PROJECT_NAME} ${SOURCES} ${HEADERS} ${IMGUI_SOURCES})
-target_link_libraries(${PROJECT_NAME} PRIVATE gc_settings)
-
-# Move assets to .exe
-add_custom_target(CopyShaders ALL
-	COMMAND ${CMAKE_COMMAND} -E copy_directory
-	"${PROJECT_SOURCE_DIR}/shaders"
-	"${CMAKE_BINARY_DIR}/shaders"
-)
-add_dependencies(menv CopyShaders)
 
 if(EXISTS "${CMAKE_SOURCE_DIR}/meshes")
-    add_custom_target(CopyMeshes ALL
-        COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_SOURCE_DIR}/meshes"
-        "${CMAKE_BINARY_DIR}/meshes"
-    )
-    add_dependencies(${PROJECT_NAME} CopyMeshes)
+    add_custom_target(CopyMeshes ALL COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${PROJECT_SOURCE_DIR}/meshes" "${CMAKE_BINARY_DIR}/meshes")
+    if(GC_BUILD_APP)
+        add_dependencies(menv CopyMeshes)
+    endif()
 endif()
 
-# ---- Tests (no window or GPU needed): ctest --test-dir build ----
-enable_testing()
-# everything but the app itself (window, GUI)
-set(TEST_SOURCES ${SOURCES})
-list(FILTER TEST_SOURCES EXCLUDE REGEX "src/app/")
-add_executable(gc_tests tests/tests.cpp ${TEST_SOURCES} ${IMGUI_SOURCES})
-target_link_libraries(gc_tests PRIVATE gc_settings)
-add_test(NAME gc_tests COMMAND gc_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+if(GC_BUILD_TESTS)
+    enable_testing()
+    add_executable(gc_tests tests/tests.cpp)
+    target_link_libraries(gc_tests PRIVATE gc_core)
+    add_test(NAME gc_tests COMMAND gc_tests WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+    add_executable(gc_export_tests tests/export_tests.cpp)
+    target_link_libraries(gc_export_tests PRIVATE gc_io)
+    add_test(NAME gc_export_tests COMMAND gc_export_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+endif()

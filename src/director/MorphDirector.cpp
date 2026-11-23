@@ -2,6 +2,26 @@
 #include "SplatHeat.h"
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
+
+MorphPaint MorphDirector::CapturePaint(int segment) const {
+    if (segment == slot && !points.empty()) return hasPaint ? MorphPaint{points, paint} : MorphPaint{};
+    for (const auto& entry : savedPaint)
+        if (entry.first == segment) return {entry.second.points, entry.second.paint};
+    return {};
+}
+
+void MorphDirector::RestorePaint(int segment, const MorphPaint& saved) {
+    if (saved.points.size() != saved.values.size()) throw std::invalid_argument("Invalid timing paint");
+    savedPaint.erase(std::remove_if(savedPaint.begin(), savedPaint.end(),
+                    [&](const auto& e) { return e.first == segment; }), savedPaint.end());
+    savedPaint.push_back({segment, {saved.points, saved.values}});
+    if (slot == segment && !points.empty()) {
+        auto bound = points;
+        points.clear(); // Don't overwrite the restored snapshot inside Bind.
+        Bind(bound, cell, segment);
+    }
+}
 
 // Typical spacing between neighbouring points, from a sample of them.
 static float PointSpacing(const std::vector<glm::vec3>& pts) {

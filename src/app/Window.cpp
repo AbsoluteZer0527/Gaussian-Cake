@@ -2,6 +2,9 @@
 #include "Parallel.h"
 #include "PiecewiseMorph.h"
 #include "RigidInterp.h"
+#include "MorphPlayback.h"
+#include "Project.h"
+#include "GlbExporter.h"
 #include "SphereMap.h"
 
 #include "imgui.h"
@@ -101,6 +104,10 @@ static bool                      g_sdfOnGpu = false;      // the in-between SDF 
 enum class MorphShown { None, A, Blend, B };
 static MorphShown                g_morphShown = MorphShown::None;
 static float                     g_lastSdfT   = -1.0f;
+
+static unsigned g_projectSeed = 42;
+static MorphSampleOptions g_exportSampling;
+static float g_exportScale = 1.0f;
 
 // ---- Morph Director ----
 MorphTimeline Window::timeline;
@@ -512,7 +519,7 @@ bool Window::initializeProgram() {
     return true;
 }
 
-// Find the index of a mesh filename in meshNames (returns 0 if not found → "(blob)").
+// Find the index of a mesh filename in meshNames (returns 0 if not found â†’ "(blob)").
 // meshIndex 0 is the blob sentinel, so real meshes are at index (position_in_meshNames + 1).
 static int FindMeshIndex(const std::string& filename) {
     for (size_t i = 0; i < Window::meshNames.size(); ++i) {
@@ -884,6 +891,7 @@ void Window::displayCallback(GLFWwindow* window) {
     if (!hideGui) {
         Window::DrawMainGUI();
         Window::DrawDirectorGUI();   // the Animation window, on the right
+        Window::DrawProjectGUI();    // project files and export, below Animation
     }
 
     ImGui::Render();
@@ -917,7 +925,7 @@ void Window::SaveScreenshot(const std::string& path, int w, int h) {
 // OT pipeline
 
 // Greedy approximate discrete OT: match each point in ptsA to the nearest
-// unmatched point in ptsB. O(N^2) — fine for N <= 2000 on a single Bake click.
+// unmatched point in ptsB. O(N^2) â€” fine for N <= 2000 on a single Bake click.
 static std::vector<glm::vec3> GreedyDiscreteOT(
     const std::vector<glm::vec3>& ptsA,
     const std::vector<glm::vec3>& ptsB)
@@ -932,7 +940,7 @@ static std::vector<glm::vec3> GreedyDiscreteOT(
         for (int j = 0; j < (int)ptsB.size(); j++) {
             if (used[j]) continue;
             glm::vec3 d = ptsA[i] - ptsB[j];
-            float dist = glm::dot(d, d); // squared distance — avoids sqrt
+            float dist = glm::dot(d, d); // squared distance â€” avoids sqrt
             if (dist < bestDist) { bestDist = dist; bestJ = j; }
         }
         result[i]   = ptsB[bestJ];
@@ -1944,88 +1952,6 @@ void Window::ComputeOTAndSpawnParticles() {
 //
 // Either way the real meshes are shown exactly at t = 0 and t = 1.
 
-static const int kMaxTemplateFaces = 40000;
-
-// Load, normalize, weld, close small holes, orient outward.
-// m: the cleaned, welded mesh the morph uses; data: the file as loaded, with its colours.
-static bool LoadMorphMesh(const std::string& path, IndexedMesh& m, TopologyInfo& info, MeshData& data) {
-    if (!LoadNormalized(path, data)) return false;
-    MeshTopology::Build(data.tris, m);
-    int filled = MeshTopology::FillSmallHoles(m, 40);
-    // the signed volume in OrientOutward only means something once the winding agrees
-    bool orientable = MeshTopology::OrientConsistently(m);
-    MeshTopology::OrientOutward(m);
-    info = MeshTopology::Analyze(m);
-    info.orientable = orientable;
-    std::cout << "[Morph] " << path << ": " << info.Describe();
-    if (filled) std::cout << " (" << filled << " small holes filled)";
-    std::cout << "\n";
-    return true;
-}
-
-// Empty if the two meshes can share one topology, else the reason they can't.
-static std::string TopologyMismatch(const TopologyInfo& a, const std::string& nameA,
-                                    const TopologyInfo& b, const std::string& nameB) {
-    const TopologyInfo* infos[2] = { &a, &b };
-    const std::string*  names[2] = { &nameA, &nameB };
-    for (int k = 0; k < 2; ++k) {
-        if (infos[k]->parts != 1)
-            return *names[k] + " has " + std::to_string(infos[k]->parts) + " parts";
-        if (infos[k]->nonManifoldEdges > 0)
-            return *names[k] + " has non-manifold edges";
-        if (!infos[k]->orientable)
-            return *names[k] + " is non-orientable";
-    }
-    if (a.genus != b.genus)
-        return "different genus (" + std::to_string(a.genus) + " vs " + std::to_string(b.genus) + ")";
-    if (a.euler != b.euler)
-        return "different Euler characteristic (chi " + std::to_string(a.euler) + " vs " +
-               std::to_string(b.euler) + ")";
-    if (a.boundaryLoops != b.boundaryLoops)
-        return "different number of holes (" + std::to_string(a.boundaryLoops) + " vs " +
-               std::to_string(b.boundaryLoops) + ")";
-    return "";
-}
-
-// Everything a topology bake needs, copied when Bake is clicked so GUI
-// changes during the bake can't affect it.
-struct TrueMorphSettings {
-    std::string pathA, pathB;
-    MorphMethod method;
-    int   sdfResolution, sampleCount;
-    float fitStiffness;
-    bool  fitCotan;
-    int   mixtureK;
-    float sinkhornEps, posteriorTemp;
-    glm::vec3 fallbackColor;   // display colour of a mesh without colours, beside one with them
-    std::vector<MorphPin> pins;   // Morph Director: points on A that must land on points on B
-    bool sphereMatch = true;      // shared topology: fold-free matching through the sphere
-};
-
-struct TrueMorphResult {
-    bool ok = false;
-    IndexedMesh a, b;                    // cleaned endpoint meshes
-    MeshData dataA, dataB;               // the files as loaded (with materials), if coloured
-    std::vector<glm::vec3> colorsA, colorsB;               // per vertex of a / b (empty: no colours)
-    std::vector<glm::vec3> sharedColorStart, sharedColorEnd;
-    std::vector<CornerUV>  sharedCorners;   // textured meshes: each template corner's uv on A and B
-    bool shared = false;
-    std::vector<unsigned int> sharedIndices;
-    std::vector<glm::vec3>    sharedStart, sharedEnd;
-    SDFMorph sdf;
-    bool piecewise = false;
-    PiecewiseMorph pieces;               // Piecewise: the meshes that follow the SDF surface
-    int sdfVertCap = 0, sdfIndexCap = 0; // GPU buffer sizes that fit every frame (with room)
-    Gaussian gA, gB;
-    OTMap map;
-    std::string status;
-    // Bench numbers (Window::BenchReport)
-    int    folds = -1;          // shared: template triangles turned > 90 degrees by the fit
-    int    inverted = -1;       // shared: ...and those facing against the target (visible folds)
-    float  fitError = -1.0f;    // shared: mean template-to-target distance before the lock
-    double fitMs = 0.0, bakeMs = 0.0;
-};
-
 // The baked Piecewise morph (main thread)
 static PiecewiseMorph g_piecewise;
 static RigidInterp    g_rigid;        // rigid in-betweens of the active shared step (built on first use)
@@ -2036,284 +1962,6 @@ static int  g_pieceShown = -1;   // segment the mesh renderer holds
 
 // The slow part of a topology bake. Runs on a background thread, so it only
 // touches its own data (no GL, no Window state).
-static TrueMorphResult RunTrueMorphBake(TrueMorphSettings st) {
-    TrueMorphResult res;
-    auto t0 = std::chrono::steady_clock::now();
-
-    SetBakeStage(0, 2);
-    TopologyInfo infoA, infoB;
-    MeshData dataA, dataB;
-    if (!LoadMorphMesh(st.pathA, res.a, infoA, dataA)) return res;
-    g_bakeDone++;
-    if (!LoadMorphMesh(st.pathB, res.b, infoB, dataB)) return res;
-    g_bakeDone++;
-
-    // Colours: every surface the morph shows takes them from the closest
-    // point of the original meshes. Only if at least one of them has any.
-    const bool colored = dataA.HasAppearance() || dataB.HasAppearance();
-    SurfaceColor colorA, colorB;
-    if (colored) {
-        colorA.Build(dataA, st.fallbackColor);
-        colorB.Build(dataB, st.fallbackColor);
-        res.colorsA = colorA.At(res.a.verts);
-        res.colorsB = colorB.At(res.b.verts);
-    }
-    if (dataA.HasAppearance()) res.dataA = std::move(dataA);
-    if (dataB.HasAppearance()) res.dataB = std::move(dataB);
-    std::string nameA = std::filesystem::path(st.pathA).filename().string();
-    std::string nameB = std::filesystem::path(st.pathB).filename().string();
-
-    std::vector<Triangle> trisA = MeshTopology::ToTriangles(res.a);
-    std::vector<Triangle> trisB = MeshTopology::ToTriangles(res.b);
-
-    std::string mismatch = TopologyMismatch(infoA, nameA, infoB, nameB);
-    res.shared = (st.method == MorphMethod::SharedTopology) ||
-                 (st.method == MorphMethod::Auto && mismatch.empty());
-
-    SetBakeStage(1, 1);   // aligning shapes
-    std::vector<glm::vec3> samplesA = MeshSampler::Sample(trisA, st.sampleCount);
-    std::vector<glm::vec3> samplesB = MeshSampler::Sample(trisB, st.sampleCount);
-    res.gA.FitFromPoints(samplesA);
-    res.gB.FitFromPoints(samplesB);
-    res.map = OptimalTransport::Compute(res.gA, res.gB);
-
-    // Part-by-part alignment: a Gaussian mixture on each shape, a Sinkhorn
-    // plan between the parts, one map per matched pair (K = 1: just res.map).
-    // Used by the SDF morph.
-    MixtureOTMap mixAB;
-    const bool useMixture = st.mixtureK > 1 && !res.shared;
-    if (useMixture) {
-        GaussianMixture mA, mB;
-        mA.Fit(samplesA, st.mixtureK);
-        mB.Fit(samplesB, st.mixtureK);
-        mixAB = OptimalTransport::ComputeMixture(mA, mB, st.sinkhornEps, st.posteriorTemp);
-    }
-
-    char buf[512];
-    SetBakeStage(res.shared ? 2 : 3, 1);   // matching surfaces / building the distance field
-    if (res.shared) {
-        // The template is the mesh with more faces, unless it is too big to fit
-        // quickly; then the smaller one is subdivided up to a similar size.
-        bool templateIsA = res.a.FaceCount() >= res.b.FaceCount();
-        if ((templateIsA ? res.a : res.b).FaceCount() > kMaxTemplateFaces)
-            templateIsA = !templateIsA;
-        const IndexedMesh& other = templateIsA ? res.b : res.a;
-
-        IndexedMesh tmpl = templateIsA ? res.a : res.b;
-        bool subdivided = false;
-        while (tmpl.FaceCount() * 4 <= kMaxTemplateFaces && tmpl.FaceCount() < other.FaceCount()) {
-            std::vector<Triangle> t = MeshTopology::ToTriangles(tmpl);
-            MeshTopology::Subdivide(t, 1);
-            MeshTopology::Build(t, tmpl);
-            subdivided = true;
-        }
-
-        // Rough affine alignment by the Gaussian OT map, template -> target.
-        // (The part-by-part mixture map was tried here: its seams between
-        // parts make the template fold more, so the fit starts from the
-        // smooth affine map and does the fine alignment itself.)
-        OTMap toTarget = templateIsA ? res.map : OptimalTransport::Compute(res.gB, res.gA);
-        std::vector<glm::vec3> aligned(tmpl.verts.size());
-        for (size_t i = 0; i < aligned.size(); ++i)
-            aligned[i] = OptimalTransport::Apply(toTarget, tmpl.verts[i]);
-
-        FitParams params;
-        params.stiffnessScale = st.fitStiffness;
-        params.cotanLaplacian = st.fitCotan;
-        // Pins: the template vertex nearest the pin's end on the template's
-        // shape must land on its other end (on the fitted shape)
-        if (!st.pins.empty()) {
-            PointGrid grid;
-            grid.Build(tmpl.verts, 0.05f);
-            SurfaceBVH onTarget;   // a pin's other end, snapped onto the target's surface
-            onTarget.Build(templateIsA ? trisB : trisA);
-            for (const MorphPin& pin : st.pins) {
-                int v = grid.Nearest(templateIsA ? pin.onA : pin.onB);
-                if (v >= 0) params.pins.push_back({ v, onTarget.Closest(templateIsA ? pin.onB : pin.onA).point });
-            }
-        }
-        FitStats stats;
-        std::vector<glm::vec3> fitted;
-        // Fold-free matching: when both are closed genus-0 surfaces, match
-        // them through the sphere (SphereMap) instead of pulling the template
-        // onto the target, which folds where the shapes differ a lot.
-        std::string matchNote;
-        if (st.sphereMatch) {
-            const std::vector<Triangle>& targetTris = templateIsA ? trisB : trisA;
-            auto t1 = std::chrono::steady_clock::now();
-            std::vector<glm::vec3> sT, sO;
-            SphereStats ssT, ssO;
-            bool ok = SphereMap::Compute(tmpl, sT, &ssT) && SphereMap::Compute(other, sO, &ssO);
-            if (ok) {
-                // turn the template's sphere to agree with the rough OT alignment:
-                // where each (aligned) template vertex lands on the target, on its sphere
-                SurfaceBVH bvhO;
-                bvhO.Build(targetTris);
-                std::vector<std::pair<glm::vec3, glm::vec3>> pairs;
-                std::vector<float> weights;
-                int stride = std::max(1, (int)tmpl.verts.size() / 2000);
-                for (size_t i = 0; i < tmpl.verts.size(); i += stride) {
-                    SurfaceBVH::Hit h = bvhO.Closest(aligned[i]);
-                    if (h.tri < 0) continue;
-                    unsigned a = other.indices[3 * h.tri], b = other.indices[3 * h.tri + 1], c = other.indices[3 * h.tri + 2];
-                    glm::vec3 w = Barycentric(h.point, other.verts[a], other.verts[b], other.verts[c]);
-                    pairs.push_back({ sT[i], glm::normalize(w.x * sO[a] + w.y * sO[b] + w.z * sO[c]) });
-                    weights.push_back(1.0f);
-                }
-                float pinW = 0.1f * (float)pairs.size();   // a pin counts like a tenth of everything else
-                for (const auto& pin : params.pins) {
-                    pairs.push_back({ sT[pin.first], SphereMap::SpherePointOf(other, sO, pin.second) });
-                    weights.push_back(pinW);
-                }
-                glm::mat3 R = SphereMap::Kabsch(pairs, weights);
-                std::vector<glm::vec3> turned(sT.size());
-                for (size_t i = 0; i < sT.size(); ++i) turned[i] = R * sT[i];
-                // Pins: a Moebius map of the sphere takes up to 3 of them
-                // exactly where they belong, and stays one-to-one (no folds)
-                std::vector<glm::vec3> pinFrom, pinTo;
-                for (size_t k = 0; k < params.pins.size() && k < 3; ++k) {
-                    pinFrom.push_back(turned[params.pins[k].first]);
-                    pinTo.push_back(SphereMap::SpherePointOf(other, sO, params.pins[k].second));
-                }
-                SphereMap::MoebiusFit(pinFrom, pinTo, turned);
-                fitted = SphereMap::Transfer(turned, other, sO);
-                // a 4th pin and beyond: a light, stiff fit from here that holds them all
-                FitStats pinStats;
-                if (params.pins.size() > 3) {
-                    FitParams light = params;
-                    light.stages = 3;
-                    light.stiffnessEnd = 5.0f;
-                    fitted = MeshFitter::Fit(tmpl, fitted, targetTris, light, &pinStats);
-                } else {
-                    float err = 0.0f;
-                    for (const auto& pin : params.pins) err += glm::length(fitted[pin.first] - pin.second);
-                    pinStats.pinError = params.pins.empty() ? 0.0f : err / params.pins.size();
-                }
-                stats.flipped  = MeshFitter::CountFlips(tmpl, aligned, fitted);
-                stats.inverted = MeshFitter::CountInverted(tmpl, fitted, bvhO);
-                stats.meanDist = params.pins.empty() ? 0.0f : pinStats.meanDist;
-                stats.pinError = pinStats.pinError;
-                stats.ms = MsSince(t1);
-                char note[128];
-                snprintf(note, sizeof(note), " Matched through the sphere (%d + %d flow steps).",
-                         ssT.flowSteps, ssO.flowSteps);
-                matchNote = note;
-            } else {
-                matchNote = " Sphere matching unavailable (not two closed genus-0 surfaces, or the sphere map folded): fitted instead.";
-            }
-        }
-        if (fitted.empty())
-            fitted = MeshFitter::Fit(tmpl, aligned, templateIsA ? trisB : trisA, params, &stats);
-        res.folds    = stats.flipped;
-        res.inverted = stats.inverted;
-        res.fitError = stats.meanDist;
-        res.fitMs    = stats.ms;
-
-        res.sharedIndices = tmpl.indices;
-        res.sharedStart   = templateIsA ? tmpl.verts : fitted;
-        res.sharedEnd     = templateIsA ? fitted : tmpl.verts;
-        if (colored) {
-            res.sharedColorStart = colorA.At(res.sharedStart);
-            res.sharedColorEnd   = colorB.At(res.sharedEnd);
-            bool textured = false;
-            for (const MeshData* data : { &res.dataA, &res.dataB }) {
-                for (const Material& m : data->materials) {
-                    if (m.texture) textured = true;
-                }
-            }
-            if (textured)
-                res.sharedCorners = PullBackCorners(res.sharedStart, res.sharedEnd, res.sharedIndices, colorA, colorB);
-        }
-
-        char pinText[96] = "";
-        if (!params.pins.empty())
-            snprintf(pinText, sizeof(pinText), " %d pins (off by %.3f before the lock).",
-                     (int)params.pins.size(), stats.pinError);
-        snprintf(buf, sizeof(buf),
-                 "Shared topology: %s (%d tris%s) fitted onto %s in %.0f ms. "
-                 "Mean error %.4f, %d folded tris.%s%s%s",   // folded = facing against the target
-                 (templateIsA ? nameA : nameB).c_str(), tmpl.FaceCount(),
-                 subdivided ? ", subdivided" : "", (templateIsA ? nameB : nameA).c_str(),
-                 stats.ms, stats.meanDist, stats.inverted, pinText,
-                 mismatch.empty() ? "" : " Warning: ", mismatch.c_str());
-        strncat(buf, matchNote.c_str(), sizeof(buf) - strlen(buf) - 1);
-    } else {
-        res.piecewise = st.method == MorphMethod::Piecewise ||
-                        (st.method == MorphMethod::Auto && !mismatch.empty());
-        res.sdf.Build(trisA, trisB, res.map, st.sdfResolution,
-                      colored ? &colorA : nullptr, colored ? &colorB : nullptr,
-                      useMixture ? &mixAB : nullptr);
-        std::vector<glm::vec3> probe(samplesA.begin(), samplesA.begin() + std::min<size_t>(samplesA.size(), 4000));
-        float errAffine = res.sdf.AlignmentError(probe, true);
-        float errUsed   = res.sdf.AlignmentError(probe, false);
-
-        // Size the GPU buffers from a few CPU extractions, with room to spare
-        size_t maxVerts = 0, maxIndices = 0;
-        for (float t : { 0.0f, 0.5f, 1.0f }) {
-            std::vector<glm::vec3> v;
-            std::vector<unsigned int> idx;
-            res.sdf.Extract(t, v, idx);
-            maxVerts   = std::max(maxVerts, v.size());
-            maxIndices = std::max(maxIndices, idx.size());
-        }
-        res.sdfVertCap  = (int)(2 * maxVerts + 1024);
-        res.sdfIndexCap = (int)(2 * maxIndices + 6 * 1024);
-
-        char align[160];
-        if (useMixture)
-            snprintf(align, sizeof(align), " Aligned by %d parts (%.0f%% strength, no folds): "
-                     "A lands %.3f from B (one affine map: %.3f).",
-                     st.mixtureK, 100.0f * res.sdf.warpStrength, errUsed, errAffine);
-        else
-            snprintf(align, sizeof(align), " Aligned by one affine map: A lands %.3f from B.", errAffine);
-        snprintf(buf, sizeof(buf), "SDF morph (%d^3 grid) built in %.0f ms%s%s.%s",
-                 st.sdfResolution, res.sdf.buildMs,
-                 mismatch.empty() ? "" : ": ", mismatch.c_str(), align);
-
-        if (res.piecewise) {
-            // real meshes following the SDF surface, switching at topology events
-            PiecewiseMorph::Params pp;
-            pp.progress = [](int phase, int done, int total) {
-                int stage = phase == 0 ? 4 : 5;   // finding topology changes / fitting meshes
-                if (g_bakeStage.load() != stage) SetBakeStage(stage, total);
-                g_bakeTotal = std::max(1, total);
-                g_bakeDone = done;
-            };
-            pp.fit.stiffnessScale = st.fitStiffness;
-            pp.fit.cotanLaplacian = st.fitCotan;
-            // Each fit starts close (from the last keyframe), so fewer stiffness
-            // stages, and it stays stiffer: following a surface, not finding it
-            pp.fit.stages = 4;
-            pp.fit.stiffnessEnd = 1.5f;
-            pp.fit.relaxRounds = 3;
-            pp.fit.constantWeights = true;   // each fit starts from the last keyframe: close
-            res.piecewise = res.pieces.Build(res.sdf, res.a, res.b, res.colorsA, res.colorsB,
-                                             colored ? &colorA : nullptr, colored ? &colorB : nullptr, pp);
-            if (res.piecewise) {
-                std::string ev;
-                for (const PiecewiseEvent& e : res.pieces.events) {
-                    char one[96];
-                    if (e.what.empty()) snprintf(one, sizeof(one), " switch at t = %.2f (same topology)", e.t);
-                    else snprintf(one, sizeof(one), " %s at t = %.2f;", e.what.c_str(), e.t);
-                    ev += one;
-                }
-                std::string sdfPart = buf;
-                snprintf(buf, sizeof(buf), "Piecewise: %d meshes (%d fits, %.0f ms):%s %s",
-                         (int)res.pieces.segments.size(), res.pieces.fits, res.pieces.ms, ev.c_str(),
-                         sdfPart.c_str());
-            }
-        }
-    }
-    res.status = buf;
-    if (!res.shared && !st.pins.empty())
-        res.status += " Pins ignored: they only steer a shared-topology fit.";
-    SetBakeStage(6, 1);   // done
-    res.bakeMs = MsSince(t0);
-    std::cout << "[Morph] " << res.status << " (bake " << (int)res.bakeMs << " ms)\n";
-    res.ok = true;
-    return res;
-}
-
 static std::string PinKey(const std::vector<MorphPin>& pins) {
     std::string k;
     char buf[160];
@@ -2336,7 +1984,7 @@ static int g_activeSeg = -1;                       // segment whose data is in t
 
 static std::string MorphBakeKey(const TrueMorphSettings& st) {
     return st.pathA + "|" + st.pathB + "|" + std::to_string((int)st.method) + "|" +
-           std::to_string(st.sdfResolution) + "|" + std::to_string(st.sampleCount) + "|" +
+           std::to_string(st.sdfResolution) + "|" + std::to_string(st.sampleCount) + "|" + std::to_string(st.seed) + "|" +
            std::to_string(st.fitStiffness) + "|" + std::to_string((int)st.fitCotan) + "|" +
            std::to_string(st.mixtureK) + "|" + std::to_string(st.sinkhornEps) + "|" +
            std::to_string(st.posteriorTemp) + "|" +
@@ -2422,6 +2070,7 @@ static TrueMorphSettings SegmentSettings(int k) {
     st.method        = Window::morphMethod;
     st.sdfResolution = Window::sdfResolution;
     st.sampleCount   = Window::sampleCount;
+    st.seed          = g_projectSeed;
     st.fitStiffness  = Window::fitStiffness;
     st.fitCotan      = Window::fitCotan;
     st.mixtureK      = Window::morphMixtureK;
@@ -2488,7 +2137,10 @@ void Window::BakeTimeline() {
         std::vector<TrueMorphResult> out;
         for (size_t i = 0; i < todo.size(); ++i) {
             g_segBaking = (int)i;
-            out.push_back(RunTrueMorphBake(todo[i]));
+            out.push_back(RunTrueMorphBake(todo[i], [](int stage, int done, int total) {
+                if (g_bakeStage.load() != stage) SetBakeStage(stage, total);
+                g_bakeTotal = total; g_bakeDone = done;
+            }));
         }
         return out;
     });
@@ -2613,11 +2265,7 @@ void Window::UpdateTrueMorph(float dt) {
             static std::vector<float> uniform;
             if (!u) uniform.assign(g_sharedStart.size(), t);
             const std::vector<float>& times = u ? *u : uniform;
-            g_rigid.Evaluate(times, g_sharedCurrent);
-            for (size_t i = 0; i < g_sharedCurrent.size(); ++i) {
-                float tc = glm::clamp(times[i], 0.0f, 1.0f);
-                g_sharedCurrent[i].y -= style.sag * 4.0f * tc * (1.0f - tc);
-            }
+            EvaluateSharedMorph(g_sharedStart, g_sharedEnd, times, style.sag, &g_rigid, g_sharedCurrent);
             if (tools) SetPickSurface(g_sharedCurrent, g_sharedIndices);
             if (g_morphTexturedOn) {   // positions from the solve, textures still blend by time
                 g_morphTextured->SetPositions(g_sharedCurrent, g_sharedIndices);
@@ -2642,12 +2290,9 @@ void Window::UpdateTrueMorph(float dt) {
 
         // the CPU positions: for the CPU path, and for the tools to pick from
         if (!gpu || tools) {
-            for (size_t i = 0; i < g_sharedCurrent.size(); ++i) {
-                float ui = u ? (*u)[i] : t;
-                float tc = glm::clamp(ui, 0.0f, 1.0f);
-                g_sharedCurrent[i] = g_sharedStart[i] + ui * (g_sharedEnd[i] - g_sharedStart[i]);
-                g_sharedCurrent[i].y -= style.sag * 4.0f * tc * (1.0f - tc);
-            }
+            std::vector<float> uniform;
+            if (!u) uniform.assign(g_sharedStart.size(), t);
+            EvaluateSharedMorph(g_sharedStart, g_sharedEnd, u ? *u : uniform, style.sag, nullptr, g_sharedCurrent);
             if (tools) SetPickSurface(g_sharedCurrent, g_sharedIndices);
         }
         // textured: the vertex shader blends the shapes, the fragment shader
@@ -2867,7 +2512,7 @@ static std::string Clock(double seconds) {
     return buf;
 }
 
-// The bake's progress bar. Full: "Step 2/3 · Fitting meshes 7/19 · 0:42,
+// The bake's progress bar. Full: "Step 2/3 Â· Fitting meshes 7/19 Â· 0:42,
 // ~1:10 left" with a tooltip; compact (the Animation window): the step and
 // count only. width < 0: the rest of the row.
 static void DrawBakeProgress(bool compact, float width = -1.0f) {
@@ -2995,7 +2640,27 @@ static void PropLabel(const char* label, const char* tooltip) {
     ImGui::SetNextItemWidth(-1.0f);
 }
 
-// The Animation window (Topology and Splats), on the right of the screen.
+// Stack the two tool windows on first use and when the viewport changes.
+// Each remains independently movable, resizable and scrollable afterwards.
+static void PlaceToolWindow(bool project) {
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    static ImVec2 lastDisplay[2] = {ImVec2(-1, -1), ImVec2(-1, -1)};
+    ImVec2& last = lastDisplay[project ? 1 : 0];
+    const ImGuiCond cond = display.x != last.x || display.y != last.y
+        ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
+    last = display;
+    const float margin = 10.0f;
+    const float available = std::max(1.0f, display.y - 3.0f * margin);
+    const float width = std::min(400.0f, display.x * 0.4f);
+    const float exportHeight = std::min(7.0f * ImGui::GetFrameHeightWithSpacing() +
+        2.0f * ImGui::GetStyle().WindowPadding.y, available * 0.5f);
+    const float animationHeight = available - exportHeight;
+    ImGui::SetNextWindowPos(ImVec2(display.x - margin,
+        project ? animationHeight + 2.0f * margin : margin), cond, ImVec2(1.0f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(width, project ? exportHeight : animationHeight), cond);
+}
+
+// The Animation window (Topology and Splats), above Project & Export.
 // Visual first: a transport bar and a dope-sheet track, style tiles, an
 // easing curve, an icon toolbar. Explanations live in the tooltips.
 void Window::DrawDirectorGUI() {
@@ -3004,18 +2669,8 @@ void Window::DrawDirectorGUI() {
     tl.SyncSegments();
     const bool topo = renderMode == RenderMode::TriangleMorph;
 
-    // Pinned to the right edge: placed there on first use and whenever the
-    // app window changes size; it can still be moved or resized by hand.
     ImGuiIO& io = ImGui::GetIO();
-    static float lastW = -1.0f, lastH = -1.0f;
-    ImGuiCond cond = (io.DisplaySize.x != lastW || io.DisplaySize.y != lastH) ? ImGuiCond_Always
-                                                                              : ImGuiCond_FirstUseEver;
-    lastW = io.DisplaySize.x;
-    lastH = io.DisplaySize.y;
-    const float margin = 10.0f;
-    float width = std::min(400.0f, io.DisplaySize.x * 0.4f);
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - margin, margin), cond, ImVec2(1.0f, 0.0f));
-    ImGui::SetNextWindowSize(ImVec2(width, io.DisplaySize.y - 2.0f * margin), cond);
+    PlaceToolWindow(false);
     if (!ImGui::Begin("Animation")) {
         ImGui::End();
         return;
@@ -3281,12 +2936,161 @@ void Window::DrawDirectorGUI() {
     ImGui::End();
 }
 
+
+// UI adapters over the headless project/export library.
+static MorphProject CaptureProject() {
+    if (Window::renderMode != RenderMode::TriangleMorph || !TimelineBakeable())
+        throw std::runtime_error("Choose Topology mode and mesh shapes before saving or exporting.");
+    MorphProject p;
+    p.bake=SegmentSettings(0); p.sampling=g_exportSampling;
+    p.sampling.rigid=Window::rigidInBetweens; p.exportScale=g_exportScale;
+    p.origin=Window::director.origin; p.hasOrigin=Window::director.hasOrigin;
+    p.loop=Window::loopPlayback; p.selected=Window::timeline.selected;
+    std::unordered_map<int,std::string> ids;
+    for (int key:Window::timeline.keys) {
+        if (!ids.count(key)) {
+            std::string id="shape-"+std::to_string(ids.size()+1); ids[key]=id;
+            p.assets.push_back({id,std::filesystem::absolute(Window::meshPaths[key-1]).u8string()});
+        }
+        p.keys.push_back(ids.at(key));
+    }
+    for (size_t i=0;i<Window::timeline.segs.size();++i)
+        p.segments.push_back({Window::timeline.segs[i],Window::director.CapturePaint(int(i))});
+    return p;
+}
+
+bool Window::SaveMorphProject(const std::string& path,std::string& error) {
+    try {
+        if (std::filesystem::u8path(path).extension()!=".gcproject") throw std::runtime_error("Project filename must end in .gcproject");
+        auto p=CaptureProject(); auto parent=std::filesystem::u8path(path).parent_path();
+        if (!parent.empty()) std::filesystem::create_directories(parent);
+        return ::SaveProject(path,p,error);
+    } catch (const std::exception& e) {error=e.what();return false;}
+}
+
+bool Window::LoadMorphProject(const std::string& path,std::string& error) {
+    if (morphBaking||splatBaking) {error="Wait for the current bake to finish.";return false;}
+    MorphProject p;
+    if (!::LoadProject(path,p,error)) return false;
+    StopAllMorphs(); renderMode=RenderMode::TriangleMorph;
+    std::unordered_map<std::string,int> ids;
+    for (const auto& asset:p.assets) {
+        int key=0;
+        for (size_t i=0;i<meshPaths.size();++i) {
+            std::error_code ec;
+            if (std::filesystem::equivalent(std::filesystem::u8path(asset.path),meshPaths[i],ec)) {key=int(i)+1;break;}
+        }
+        if (!key) {meshPaths.push_back(asset.path);meshNames.push_back(std::filesystem::u8path(asset.path).filename().u8string());key=int(meshPaths.size());}
+        ids[asset.id]=key;
+    }
+    timeline.keys.clear();timeline.segs.clear();
+    for (const auto& key:p.keys) timeline.keys.push_back(ids.at(key));
+    director=MorphDirector();
+    for (size_t i=0;i<p.segments.size();++i) {
+        timeline.segs.push_back(p.segments[i].spec);director.RestorePaint(int(i),p.segments[i].paint);
+    }
+    timeline.selected=p.selected;timeline.selectedKey=-1;
+    director.origin=p.origin;director.hasOrigin=p.hasOrigin;
+    morphMethod=p.bake.method;sdfResolution=p.bake.sdfResolution;sampleCount=p.bake.sampleCount;
+    fitStiffness=p.bake.fitStiffness;fitCotan=p.bake.fitCotan;morphMixtureK=p.bake.mixtureK;
+    sinkhornEps=p.bake.sinkhornEps;posteriorTemp=p.bake.posteriorTemp;sphereMatch=p.bake.sphereMatch;
+    meshRenderer->diffuseColor=p.bake.fallbackColor*p.bake.fallbackColor;
+    g_projectSeed=p.bake.seed;g_exportSampling=p.sampling;g_exportScale=p.exportScale;
+    rigidInBetweens=p.sampling.rigid;loopPlayback=p.loop;
+    autoQuality=false; // A loaded project owns its resolved bake settings.
+    meshIndexA=timeline.keys.front();meshIndexB=timeline.keys[1];
+    g_segResults.clear();g_segKeys.clear();g_activeSeg=-1;g_bakedMorphKey.clear();g_directorBoundToPreview=false;
+    error.clear();return true;
+}
+
+void Window::DrawProjectGUI() {
+    static char projectPath[1024]="out/morph.gcproject",exportPath[1024]="out/morph.glb";
+    struct Notice { std::string text, details; };
+    static Notice status;
+    static std::future<Notice> pending;
+    bool busy=pending.valid();
+    if (busy&&pending.wait_for(std::chrono::seconds(0))==std::future_status::ready) {status=pending.get();busy=false;}
+    PlaceToolWindow(true);
+    if (!ImGui::Begin("Project & Export")) {
+        ImGui::End();
+        return;
+    }
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Project");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputText("##projectfile",projectPath,sizeof(projectPath));
+    ImGui::SetItemTooltip("Project file: %s", projectPath);
+    ImGui::BeginDisabled(Window::morphBaking||Window::splatBaking);
+    float buttonWidth = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+    if (ImGui::Button("Save", ImVec2(buttonWidth, 0))) {
+        std::string error;
+        status=Window::SaveMorphProject(projectPath,error)
+            ? Notice{"Saved", projectPath} : Notice{"Save failed", error};
+    }
+    ImGui::SetItemTooltip("Save the timeline and settings");
+    ImGui::SameLine();
+    if (ImGui::Button("Load", ImVec2(buttonWidth, 0))) {
+        std::string error;
+        status=Window::LoadMorphProject(projectPath,error)
+            ? Notice{"Loaded", projectPath} : Notice{"Load failed", error};
+    }
+    ImGui::SetItemTooltip("Open a .gcproject file");
+    ImGui::EndDisabled();
+
+    ImGui::Separator();
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("GLB");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputText("##glbfile",exportPath,sizeof(exportPath));
+    ImGui::SetItemTooltip("GLB destination: %s", exportPath);
+    const float gap = ImGui::GetStyle().ItemSpacing.x;
+    const float half = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("FPS");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(half - ImGui::CalcTextSize("FPS").x - gap);
+    ImGui::SliderInt("##exportfps",&g_exportSampling.fps,1,120);
+    ImGui::SetItemTooltip("Frames sampled per second");
+    ImGui::SameLine();
+    ImGui::TextDisabled("Scale");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputFloat("##exportscale",&g_exportScale,0,0,"%.3g");
+    ImGui::SetItemTooltip("Uniform size multiplier in the exported scene");
+    ImGui::BeginDisabled(busy||Window::morphBaking||Window::splatBaking);
+    if (ImGui::Button(busy ? "Exporting...###export" : "Export GLB###export", ImVec2(-1.0f, 0.0f))) {
+        try {
+            auto p=CaptureProject();std::string path=exportPath;
+            if (std::filesystem::u8path(path).extension()!=".glb") throw std::runtime_error("Export filename must end in .glb");
+            auto parent=std::filesystem::u8path(path).parent_path();if(!parent.empty())std::filesystem::create_directories(parent);
+            pending=std::async(std::launch::async,[p,path] {
+                try {
+                    auto r=ExportProjectGLB(p,p.selected,path);
+                    return Notice{"Exported", path + "\n" + std::to_string(r.targets) +
+                        " targets, " + std::to_string(r.bytes/1024) + " KiB"};
+                } catch(const std::exception& e) {return Notice{"Export failed", e.what()};}
+            });
+            status={};
+        } catch(const std::exception& e){status={"Export failed",e.what()};}
+    }
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("Export step %d as GLB.\nShared topology, fitted endpoints, start appearance.\nBounce includes settling time.", Window::timeline.selected + 1);
+    if(!status.text.empty()) {
+        ImGui::TextUnformatted(status.text.c_str());
+        ImGui::SetItemTooltip("%s",status.details.c_str());
+    }
+    ImGui::End();
+}
+
 void Window::DrawMainGUI() {
     ImGui::Begin("Gaussian Cake");
     ImGui::PushItemWidth(ImGui::GetFontSize() * -9.0f);   // room for labels on the right
 
     // ---- 1. Type ----
-    ImGui::SeparatorText("Type");
+    ImGui::SeparatorText("Mode");
     int modeInt = (int)renderMode;
     bool modeChanged = false;
     modeChanged |= ImGui::RadioButton("Particles##mode", &modeInt, (int)RenderMode::Particles);
@@ -3341,7 +3145,10 @@ void Window::DrawMainGUI() {
     // ---- 3. Transport ----
     if (renderMode == RenderMode::Particles) {
         ImGui::SeparatorText("Transport");
-        animator->DrawParamsGUI();
+        ImGui::SliderFloat("Duration (s)", &animator->transportDuration, 0.5f, 10.0f, "%.1f");
+        const char* modes[] = {"Linear", "Ease In/Out", "Bounce"};
+        int easing = (int)animator->easingMode;
+        if (ImGui::Combo("Easing", &easing, modes, 3)) animator->easingMode = (TransportAnimator::EasingMode)easing;
     } else {
         ImGui::Spacing();
     }
@@ -3350,14 +3157,14 @@ void Window::DrawMainGUI() {
     ImGui::Spacing();
     float spacing = ImGui::GetStyle().ItemSpacing.x;
     const bool particles = renderMode == RenderMode::Particles;
-    float smallW  = ImGui::CalcTextSize("Revert").x + ImGui::GetStyle().FramePadding.x * 4.0f;
+    float smallW  = ImGui::CalcTextSize("Reverse").x + ImGui::GetStyle().FramePadding.x * 4.0f;
     float bakeW   = ImGui::GetContentRegionAvail().x - (particles ? 2.0f : 1.0f) * (smallW + spacing);
 
     ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(1.0f, 0.4f, 0.7f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 0.6f, 0.8f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.8f, 0.2f, 0.5f, 1.0f));
     ImGui::BeginDisabled(!canBake);
-    if (ImGui::Button(baking ? "Baking..." : "Bake It!", ImVec2(bakeW, 0)))
+    if (ImGui::Button(baking ? "Baking..." : "Bake", ImVec2(bakeW, 0)))
         ComputeOTAndSpawnParticles();
     ImGui::EndDisabled();
     ImGui::PopStyleColor(3);
@@ -3367,7 +3174,7 @@ void Window::DrawMainGUI() {
     if (particles) {   // the other modes play, scrub and loop in the Animation window
         ImGui::SameLine();
         ImGui::BeginDisabled(animator->state != AnimationState::GAUSSIAN_B);
-        if (ImGui::Button("Revert", ImVec2(smallW, 0)))
+        if (ImGui::Button("Reverse", ImVec2(smallW, 0)))
             animator->ReverseTransport();
         ImGui::EndDisabled();
         ImGui::SetItemTooltip("Play the morph back from B to A");
@@ -3386,7 +3193,7 @@ void Window::DrawMainGUI() {
     if (baking) {
         DrawBakeProgress(false);
     } else if (particles) {
-        animator->DrawStatusGUI();   // (the other modes: the Animation window's transport)
+        ImGui::ProgressBar(animator->GetProgress(), ImVec2(-1, 0));   // (the other modes: the Animation window's transport)
     }
     if (renderMode == RenderMode::Splats && lastBakeMs >= 0.0f && !splatBaking)
         HintText(("Last bake: " + std::to_string((int)lastBakeMs) + " ms").c_str());
@@ -3453,12 +3260,12 @@ void Window::DrawMainGUI() {
 
         // Settings the bar doesn't touch
         if (renderMode == RenderMode::TriangleMorph) {
-            ImGui::Checkbox("Fold-free matching", &sphereMatch);
+            ImGui::Checkbox("Surface match", &sphereMatch);
             ImGui::SetItemTooltip("Closed shapes without holes: match the two surfaces through a\n"
                                   "sphere, so the in-between shape can't fold over itself.\n"
                                   "Off: pull one shape onto the other (can fold where they differ).");
             ImGui::SameLine();
-            if (ImGui::Checkbox("Rigid in-betweens", &rigidInBetweens)) g_morphShown = MorphShown::None;
+            if (ImGui::Checkbox("Rigid motion", &rigidInBetweens)) g_morphShown = MorphShown::None;
             ImGui::SetItemTooltip("Turning parts keep their size mid-morph instead of collapsing\n"
                                   "(each triangle rotates and stretches; solved on the CPU).\n"
                                   "Off: straight lines per vertex, blended on the GPU.");

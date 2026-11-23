@@ -2,7 +2,7 @@
 
 #include "Camera.h"
 #include "Shader.h"
-#include "core.h"
+#include "GL.h"
 #include "ParticleSystem.h"
 #include "Gaussian.h"
 #include "OptimalTransport.h"
@@ -13,6 +13,7 @@
 #include "GltfLoader.h"
 #include "MorphDirector.h"
 #include "MorphTimeline.h"
+#include "MorphBake.h"
 
 #include <string>
 #include <vector>
@@ -22,15 +23,6 @@ enum class RenderMode {
     Particles     = 1,  // point cloud carried by Gaussian / greedy discrete OT
     Splats        = 2,  // surface-aligned 3D Gaussian splats + mixture OT
 };
-
-// How TriangleMorph builds the in-between surfaces.
-enum class MorphMethod {
-    Auto           = 0,  // shared topology when both meshes allow it, else Piecewise
-    SharedTopology = 1,  // fit the denser mesh onto the other, lerp vertices
-    SDF            = 2,  // OT-aligned distance-field blend, re-meshed per frame
-    Piecewise      = 3,  // A's mesh, then B's, following the SDF surface; switch where the topology changes
-};
-
 
 // How Particles mode carries the point cloud from A to B.
 enum class ParticleTransport {
@@ -150,6 +142,9 @@ public:
     static void UpdateSplatPreview();
     static void PollSplatBake();
     static void DrawMainGUI();
+    static void DrawProjectGUI();
+    static bool SaveMorphProject(const std::string& path, std::string& error);
+    static bool LoadMorphProject(const std::string& path, std::string& error);
 
     // Morph Director: the shape timeline (Topology: key 0 -> key 1 -> ...;
     // Splats: segment 0 only) with each segment's style and pins, and the
