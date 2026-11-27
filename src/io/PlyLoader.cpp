@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <sstream>
 #include <cfloat>
@@ -14,7 +15,7 @@ bool PlyLoader::Load(const std::string& path, std::vector<Splat>& outSplats,
 
     // std::ios::binary: on Windows, text mode would turn "\r\n" into "\n" and
     // corrupt the binary floats after the header.
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
     if (!in) {
         std::cerr << "[PlyLoader] cannot open " << path << "\n";
         return false;
@@ -51,7 +52,7 @@ bool PlyLoader::Load(const std::string& path, std::vector<Splat>& outSplats,
 
 
 size_t PlyLoader::CountSplats(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
     Header header;
     std::string error;
     return (in && ReadHeader(in, header, error)) ? header.vertexCount : 0;

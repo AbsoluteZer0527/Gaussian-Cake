@@ -39,6 +39,11 @@ bool ValidateProject(const MorphProject& p, std::string& error, bool files) {
         require(p.selected>=0&&p.selected<int(p.segments.size()),"Invalid selected step");
         require(Finite(p.origin)&&Range(p.exportScale,0.0001f,10000),"Invalid origin or export scale");
         const auto& b=p.bake;
+        require(p.mode==MorphProject::Mode::Topology || p.mode==MorphProject::Mode::Splats,"Unknown project mode");
+        const auto& spl=p.splats;
+        require(p.splatShDegree>=0&&p.splatShDegree<=3,"Invalid splat color detail");
+        require(spl.splatCount>=1&&spl.splatCount<=500000&&spl.sampleCount>=4&&spl.sampleCount<=1000000&&spl.mixtureK>=1&&spl.mixtureK<=128&&spl.mixtureK<=spl.sampleCount,"Invalid splat counts");
+        require(Range(spl.sizeMul,0.01f,10)&&Range(spl.colorMatch,0,10)&&Range(spl.sinkhornEps,0.00001f,10)&&Range(spl.posteriorTemp,0.001f,100)&&Range(spl.ply.cropRadius,0.1f,100)&&int(spl.ply.up)>=0&&int(spl.ply.up)<=3,"Invalid splat settings");
         require(int(b.method)>=0&&int(b.method)<=3 && b.sdfResolution>=8&&b.sdfResolution<=256 && b.sampleCount>=4&&b.sampleCount<=1000000,
                 "Invalid bake method, resolution, or sample count");
         require(Range(b.fitStiffness,0.01f,100)&&b.mixtureK>=1&&b.mixtureK<=128&&Range(b.sinkhornEps,0.00001f,10)&&Range(b.posteriorTemp,0.001f,100)&&Finite(b.fallbackColor),"Invalid fitting settings");
@@ -61,7 +66,13 @@ bool ValidateProject(const MorphProject& p, std::string& error, bool files) {
 bool SaveProject(const std::string& path, const MorphProject& p, std::string& error) {
     if (!ValidateProject(p,error)) return false;
     try {
-        Json j={{"format","GaussianCakeProject"},{"version",1},{"normalization","independent-aabb"}};
+        Json j={{"format","GaussianCakeProject"},{"version",2},{"normalization","independent-aabb"}};
+        j["mode"]=p.mode==MorphProject::Mode::Splats?"splats":"topology";
+        const auto& spl=p.splats;
+        j["splats"]={{"count",spl.splatCount},{"samples",spl.sampleCount},{"mixture_k",spl.mixtureK},
+            {"size",spl.sizeMul},{"sinkhorn_epsilon",spl.sinkhornEps},{"posterior_temperature",spl.posteriorTemp},
+            {"color_match",spl.colorMatch},{"crop_radius",spl.ply.cropRadius},{"up",int(spl.ply.up)},
+            {"area_preserve",p.splatAreaPreserve},{"export_dc_only",p.splatDcOnly},{"sh_degree",p.splatShDegree}};
         auto dir=fs::absolute(fs::u8path(path)).parent_path();
         j["assets"]=Json::array();
         for (const auto& a:p.assets) {
@@ -97,10 +108,21 @@ bool LoadProject(const std::string& path, MorphProject& project, std::string& er
     try {
         if (fs::file_size(fs::u8path(path))>64u*1024u*1024u) throw std::runtime_error("Project exceeds 64 MiB");
         std::ifstream in(fs::u8path(path)); Json j=Json::parse(in);
-        if (j.at("format")!="GaussianCakeProject"||j.at("version")!=1) throw std::runtime_error("Unsupported project format/version");
+        if (j.at("format")!="GaussianCakeProject"||(j.at("version")!=1&&j.at("version")!=2)) throw std::runtime_error("Unsupported project format/version");
         if (j.value("normalization", "independent-aabb") != "independent-aabb")
             throw std::runtime_error("Unsupported mesh normalization mode");
         MorphProject p;
+        if (j.at("version")==2) {
+            auto mode=j.at("mode").get<std::string>();
+            if (mode!="splats"&&mode!="topology") throw std::runtime_error("Unknown project mode");
+            p.mode=mode=="splats"?MorphProject::Mode::Splats:MorphProject::Mode::Topology;
+            const auto& v=j.at("splats"); auto& s=p.splats;
+            s.splatCount=v.at("count"); s.sampleCount=v.at("samples"); s.mixtureK=v.at("mixture_k");
+            s.sizeMul=v.at("size"); s.sinkhornEps=v.at("sinkhorn_epsilon"); s.posteriorTemp=v.at("posterior_temperature");
+            s.colorMatch=v.at("color_match"); s.ply.cropRadius=v.at("crop_radius"); s.ply.up=PlyLoadOptions::Up(v.at("up").get<int>());
+            p.splatAreaPreserve=v.at("area_preserve"); p.splatDcOnly=v.at("export_dc_only");
+            p.splatShDegree=v.value("sh_degree",3);
+        }
         auto dir=fs::absolute(fs::u8path(path)).parent_path();
         for (const auto& a:j.at("assets")) p.assets.push_back({a.at("id").get<std::string>(),(dir/fs::u8path(a.at("path").get<std::string>())).lexically_normal().u8string()});
         p.keys=j.at("keys").get<std::vector<std::string>>(); p.selected=j.at("selected"); p.loop=j.at("loop");
@@ -141,4 +163,10 @@ MorphDirector ProjectDirector(const MorphProject& p, size_t segment) {
     MorphDirector director; director.hasOrigin=p.hasOrigin; director.origin=p.origin;
     director.RestorePaint(0,p.segments.at(segment).paint);
     return director;
+}
+
+SplatBakeSettings ProjectSplatSettings(const MorphProject& p, size_t segment) {
+    auto assets=ProjectBakeSettings(p,segment);
+    auto s=p.splats; s.pathA=assets.pathA; s.pathB=assets.pathB;
+    return s;
 }

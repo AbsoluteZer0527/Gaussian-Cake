@@ -69,6 +69,8 @@ public:
     // Spherical-harmonic degree used for view-dependent colour (0 = flat DC
     // colour, up to 3); shared by every renderer.
     static int shDegree;
+    // Form libraries interpolate prelit linear colors; legacy captures use display RGB.
+    bool linearColorInput = false;
 
 private:
     GLuint program;

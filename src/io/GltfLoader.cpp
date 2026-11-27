@@ -1,12 +1,49 @@
 #include "GltfLoader.h"
 
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <glm/gtc/type_ptr.hpp>
 
 #define CGLTF_IMPLEMENTATION
 #include "cgltf.h"
+
+// Public loader paths are UTF-8. cgltf's default narrow fopen cannot open these
+// paths on Windows; use native filesystem paths for the GLB and external buffers.
+static void ReleaseFile(const cgltf_memory_options* memory, const cgltf_file_options*, void* data) {
+    if (memory->free_func) memory->free_func(memory->user_data, data);
+    else std::free(data);
+}
+
+static cgltf_result ReadFile(const cgltf_memory_options* memory, const cgltf_file_options* file,
+                            const char* path, cgltf_size* size, void** data) {
+    try {
+        std::ifstream input(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
+        if (!input) return cgltf_result_file_not_found;
+        const auto length = input.tellg();
+        if (length < 0) return cgltf_result_io_error;
+        const cgltf_size bytes = size && *size ? *size : static_cast<cgltf_size>(length);
+        if (bytes > static_cast<cgltf_size>(length) ||
+            bytes > static_cast<cgltf_size>(std::numeric_limits<std::streamsize>::max()))
+            return cgltf_result_io_error;
+        void* buffer = memory->alloc_func ? memory->alloc_func(memory->user_data, bytes) : std::malloc(bytes);
+        if (!buffer) return cgltf_result_out_of_memory;
+        input.seekg(0);
+        if (!input.read(static_cast<char*>(buffer), static_cast<std::streamsize>(bytes))) {
+            ReleaseFile(memory, file, buffer);
+            return cgltf_result_io_error;
+        }
+        if (size) *size = bytes;
+        if (data) *data = buffer;
+        else ReleaseFile(memory, file, buffer);
+        return cgltf_result_success;
+    } catch (const std::exception&) {
+        return cgltf_result_io_error;
+    }
+}
 
 // glTF factors and vertex colours are linear; ours are display values
 static glm::vec3 ToDisplay(const glm::vec3& linear) {
@@ -23,7 +60,7 @@ static std::shared_ptr<Texture> LoadImage(const cgltf_image* image, const std::f
         std::string uri = image->uri;
         cgltf_decode_uri(&uri[0]);   // "%20" -> " "
         uri.resize(std::strlen(uri.c_str()));
-        if (tex->LoadFile((dir / uri).string())) return tex;
+        if (tex->LoadFile((dir / std::filesystem::u8path(uri)).u8string())) return tex;
     } else {
         std::cerr << "[GltfLoader] skipping an image stored as a data URI\n";
     }
@@ -80,6 +117,8 @@ static void AddPrimitive(const cgltf_primitive& prim, const glm::mat4& world,
 bool GltfLoader::Load(const std::string& path, MeshData& out) {
     out = MeshData();
     cgltf_options options = {};
+    options.file.read = ReadFile;
+    options.file.release = ReleaseFile;
     cgltf_data* data = nullptr;
     if (cgltf_parse_file(&options, path.c_str(), &data) != cgltf_result_success) {
         std::cerr << "[GltfLoader] cannot parse " << path << "\n";
@@ -93,7 +132,7 @@ bool GltfLoader::Load(const std::string& path, MeshData& out) {
 
     // Materials first, in glTF order, so a primitive's material pointer maps
     // to the same index. Images shared by several materials load once.
-    const std::filesystem::path dir = std::filesystem::path(path).parent_path();
+    const std::filesystem::path dir = std::filesystem::u8path(path).parent_path();
     std::vector<std::shared_ptr<Texture>> images(data->images_count);
     std::vector<bool> tried(data->images_count, false);
     for (cgltf_size m = 0; m < data->materials_count; ++m) {

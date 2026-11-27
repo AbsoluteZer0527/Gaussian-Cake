@@ -42,3 +42,4 @@ meshes/*.ply
 examples/godot/.godot/
 examples/godot/morph.glb
 examples/godot/morph.glb.import
+examples/godot/morph.gcsplat

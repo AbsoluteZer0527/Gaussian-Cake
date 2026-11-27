@@ -4,10 +4,17 @@
 
 Use the **Project & Export** window to save your work or send a morph to Godot:
 
-- **Project:** save or load an editable `.gcproject` file.
-- **GLB:** select a timeline step, choose a file, and click **Export GLB**.
+- **Project:** click **Save...** or **Load...** to choose a `.gcproject` file.
+- **Form state machine:** connect reusable forms and export one library for all transitions. See the [form guide](docs/FORM_LIBRARIES.md).
+- **GLB:** select a timeline step, then click **Export GLB...** to choose where to save it.
+- **Animated splats:** in Splats mode, use **Export splats...** to write a `.gcsplat`
+  transition. Open `examples/godot/splats.tscn` and press F6 to test playback.
 
-Export supports one shared-topology step and keeps the starting appearance.
+GLB export supports one shared-topology step and keeps the starting appearance.
+Splat export includes animated positions, rotation, size, color and opacity.
+See [Animated splats](docs/ANIMATED_SPLATS.md) for generation commands, format,
+and limits. The Godot addon and sample playgrounds live in the companion
+`Godot-Gaussian-Cake` repository.
 See the [project and export guide](docs/PROJECTS_AND_EXPORT.md) for the Godot
 example, command-line tools, and export limits.
 
@@ -56,6 +63,15 @@ Think about this question: "If I have a pile of stuff in one shape, and I want t
 And if you have ever heard of this website: https://obamify.com/, it shares a similar concept, but instead, this program is 3D.
 
 ## What it does
+
+**Real-time form libraries:** prepare named shapes once, preview direct transitions
+in the tool, and export endpoint data for runtime playback without baking every
+pair. See [form-library workflow and format](docs/FORM_LIBRARIES.md).
+
+**Complex scene transitions:** generate the SyntaxSplat lighthouse island and reef,
+prepare the cactus capture, and refine selected endpoint correspondences in the core.
+See [the reproducible showcase workflow](docs/COMPLEX_TRANSITIONS.md). Compact
+pair maps improve the measured matching cost without storing animation frames.
 This is an experimental graphic project that mainly serves the purpose of applying the math concept of Optimal Transport into an actual computer animation pipeline.
 
 A low-level C++ OpenGL program that takes in **any .obj imported models** : A and B. Once you click "Bake", the program shows either (1) a **smooth animation of the model morphing from A to B**, or (2) transport animation of a **Gaussian distribution sampling from A to B**(any shape to any shape: the default blob, a mesh, or a .ply capture; pick **Greedy**, **Gaussian** or **Gaussian Mixture** transport under Advanced). This is a particle system animation project that showcases the concept of optimal transport in two ways: GreedyDiscrete OT for the mesh and Gaussian OT for the distribution.

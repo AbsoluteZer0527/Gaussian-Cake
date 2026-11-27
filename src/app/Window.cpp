@@ -5,6 +5,8 @@
 #include "MorphPlayback.h"
 #include "Project.h"
 #include "GlbExporter.h"
+#include "FilePicker.h"
+#include "FormLibraryPreview.h"
 #include "SphereMap.h"
 
 #include "imgui.h"
@@ -26,6 +28,9 @@
 #include "TexturedMeshRenderer.h"
 #include "MorphTexturedRenderer.h"
 #include "SplatHeat.h"
+#include "SplatBake.h"
+#include "SplatPlayback.h"
+#include "SplatExporter.h"
 #include "MorphDirector.h"
 #include "MorphTimeline.h"
 #include "Picking.h"
@@ -108,6 +113,8 @@ static float                     g_lastSdfT   = -1.0f;
 static unsigned g_projectSeed = 42;
 static MorphSampleOptions g_exportSampling;
 static float g_exportScale = 1.0f;
+static bool g_exportDcOnly = false;
+static bool g_projectExportBusy = false;
 
 // ---- Morph Director ----
 MorphTimeline Window::timeline;
@@ -155,8 +162,6 @@ static float g_splatE = 0.0f, g_splatStretchOn = 1.0f;
 static float g_splatMidGrow = 0.3f;   // splats grow up to +30% halfway (SplatClockAt); set by the style
 
 // Heat wave (HeatWaveDelay): only computed once the Heat Wave slider is above 0
-static const double kWaveSigma        = 0.6;    // how far the source's heat spreads (the shapes span about 2 units)
-static const double kWaveSeedFraction = 0.02;   // the lowest 2% of splats are the source
 static float g_splatWaveCell = 0.0f;            // neighbour-search cell of the baked splats
 static void EnsureSplatDelay();
 // The splat timeline (defined with the splat bake)
@@ -569,6 +574,7 @@ bool Window::initializeObjects() {
 }
 
 void Window::cleanUp() {
+    FormPreview::Shutdown();
     if (particleSystem) particleSystem->ReleaseGL();
     delete particleSystem;
     delete meshRenderer;
@@ -685,6 +691,9 @@ void Window::idleCallback() {
 
     deltaTime = glm::min(deltaTime, 0.05f);
 
+    FormPreview::Tick(deltaTime);
+    if (FormPreview::Active() || FormPreview::Preparing()) return;
+
     auto cpuStart = std::chrono::steady_clock::now();
     SyncTimelineKeys();
     PollSplatBake();
@@ -742,20 +751,8 @@ void Window::idleCallback() {
             SplatClock clock = SplatClockAt(e, waveWidth, delay, cohesionExp, g_splatMidGrow,
                                             &style.early, &style.late);
 
-            if (smooth) {
-                glm::vec3 d = b.mean - a.mean;
-                s.mean = a.mean + clock.e * splatSmoothDisp[i] + clock.g * (d - splatSmoothDisp[i]);
-            } else {
-                s.mean = glm::mix(a.mean, b.mean, clock.e);
-            }
-            s.rot     = glm::slerp(a.rot, b.rot, clock.e);   // shortest path
-            s.scale   = clock.grow * glm::exp(glm::mix(glm::log(a.scale), glm::log(b.scale), clock.e));
-            if (stretch) {
-                float k = std::pow(splatStretch[i], clock.stretchExp);
-                s.scale.x *= k;
-                s.scale.y *= k;   // z is the thin axis
-            }
-            s.opacity = glm::mix(a.opacity, b.opacity, clock.e);
+            s = EvaluateSplat(a, b, smooth ? &splatSmoothDisp[i] : nullptr,
+                              stretch ? splatStretch[i] : 1.0f, clock);
             if (SplatRenderer::shDegree > 0 && (!SH::IsZero(a.sh) || !SH::IsZero(b.sh))) {
                 // view-dependent colour, turned with the splat (as in splat_prep.comp)
                 glm::vec3 local = glm::transpose(glm::mat3_cast(s.rot)) * glm::normalize(s.mean - camPos);
@@ -828,6 +825,9 @@ static void DrawDirectorOverlay() {
 void Window::displayCallback(GLFWwindow* window) {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
+    if (FormPreview::Active()) {
+        FormPreview::Draw(Cam->GetViewMtx(), Cam->GetProjectMtx());
+    } else if (!FormPreview::Preparing()) {
     auto cpuStart = std::chrono::steady_clock::now();
     UpdateQuality();
     if (renderMode == RenderMode::Splats && !splatMorphActive) UpdateSplatPreview();
@@ -884,14 +884,18 @@ void Window::displayCallback(GLFWwindow* window) {
         g_perf.ObserveFrame(gpuSet->Count(), gpuSet->PrepSortMs() + gpuSet->DrawMs());
     }
 
+    }
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
 
     if (!hideGui) {
+        ImGui::BeginDisabled(FormPreview::Preparing());
         Window::DrawMainGUI();
-        Window::DrawDirectorGUI();   // the Animation window, on the right
+        if (!FormPreview::Active()) Window::DrawDirectorGUI();
         Window::DrawProjectGUI();    // project files and export, below Animation
+        ImGui::EndDisabled();
+        FormPreview::GUI(!morphBaking && !splatBaking && !g_projectExportBusy);
     }
 
     ImGui::Render();
@@ -949,24 +953,6 @@ static std::vector<glm::vec3> GreedyDiscreteOT(
     return result;
 }
 
-// Rotation with local z = n (flipped to face the same side as ref's z) and
-// local x as close as possible to ref's x, so the splat spins as little as
-// possible on its way between the two frames.
-static glm::quat FrameFacing(glm::vec3 n, const glm::quat& ref) {
-    glm::vec3 refZ = ref * glm::vec3(0, 0, 1);
-    glm::vec3 refX = ref * glm::vec3(1, 0, 0);
-    if (glm::dot(n, refZ) < 0.0f) n = -n;
-
-    glm::vec3 t1 = refX - n * glm::dot(n, refX);
-    if (glm::length(t1) < 1e-6f) {
-        t1 = (std::abs(n.x) < 0.9f) ? glm::vec3(1, 0, 0) : glm::vec3(0, 1, 0);
-        t1 -= n * glm::dot(n, t1);
-    }
-    t1 = glm::normalize(t1);
-    glm::vec3 t2 = glm::cross(n, t1);
-    return glm::normalize(glm::quat_cast(glm::mat3(t1, t2, n)));
-}
-
 // ---- Splat bake: runs on a background thread, reports progress ----
 //
 // One splat set travels the whole way: A's splats start exactly on A and each
@@ -985,7 +971,6 @@ static const char* kMorphStageNames[] = {
 // Progress labels of the bake that is running (splat or topology)
 static const char* const* g_stageNames = kBakeStageNames;
 static int g_stageCount = 6;
-static const int kSplatNeighbors = 8;   // k for the cohesion smoothing graph
 static std::atomic<int> g_bakeStage{0};
 static std::atomic<int> g_bakeDone{0};
 static std::atomic<int> g_bakeTotal{1};
@@ -1009,96 +994,6 @@ static void SetBakeStage(int stage, int total) {
 
 // Everything the bake needs, copied when Bake is clicked so GUI changes
 // during the bake can't affect it.
-struct SplatBakeSettings {
-    std::string pathA, pathB;
-    int   splatCount, sampleCount, mixtureK;
-    float sizeMul, sinkhornEps, posteriorTemp;
-    float colorMatch;
-    PlyLoadOptions ply;
-    bool  heatWave;   // also compute the heat wave's delays (else EnsureSplatDelay does, if needed)
-};
-
-struct SplatBakeResult {
-    bool ok = false;
-    std::vector<Splat> start, end;   // start[i] travels to end[i]
-    std::vector<glm::vec3> smoothDisp;   // neighbour-averaged end - start
-    std::vector<float> stretch;      // per splat: the OT map's extra size factor halfway (MidwayStretch)
-    std::vector<float> delay;        // per splat: when the heat wave reaches it, in [0, 1] (empty: not computed)
-    float waveCell = 0.0f;           // neighbour-search cell for HeatWaveDelay
-    double detMin = 0.0, detMed = 0.0, detMax = 0.0;   // det J of the map over the splats
-    std::vector<int> knn;            // kSplatNeighbors nearest A-neighbours per splat (-1 = none)
-    std::vector<Splat> restA, restB; // full captures shown at rest (empty when nothing was dropped)
-    size_t cleanedA = 0, cleanedB = 0; // splats each capture kept after cleaning (0 = a mesh)
-    double ms = 0.0;
-    double loadMs = 0.0;             // part of ms spent reading the files
-    double meanMatchDist = 0.0;      // rms |T(a_i) - b_match(i)| after refinement
-    double nearestBound  = 0.0;      // rms distance to the nearest b (no one-to-one)
-    std::string pathA, pathB;        // what was baked, for RecordCleanedCount
-    PlyLoadOptions ply;
-};
-
-// Per-shape work that doesn't depend on the other shape, kept between bakes.
-// A shape is a mesh (.obj -> tris) or a capture (.ply -> splats).
-// The bake and the capture preview both run on workers and share it, so each
-// holds g_meshCacheMutex while it uses the cache.
-struct SplatMeshCache {
-    MeshData              mesh;          // meshes
-    std::vector<Splat>    splats;        // captures
-    bool  capture  = false;
-    float cropUsed = -1.0f;              // plyOptions the splats were loaded with
-    int   upUsed   = -1;
-    int mixK = -1, mixSamples = -1;      // settings the mixture was fit with
-    GaussianMixture mix;
-};
-static std::unordered_map<std::string, SplatMeshCache> g_meshCache;
-static std::mutex g_meshCacheMutex;
-
-static SplatMeshCache* GetMeshCache(const std::string& path, const PlyLoadOptions& ply) {
-    SplatMeshCache& c = g_meshCache[path];   // an empty entry the first time
-    if (IsCapture(path)) {
-        if (c.capture && c.cropUsed == ply.cropRadius && c.upUsed == (int)ply.up) return &c;
-        c = SplatMeshCache();                // new crop or up axis: reload everything
-        c.capture = true;
-        if (!PlyLoader::Load(path, c.splats, ply)) {
-            g_meshCache.erase(path);
-            return nullptr;
-        }
-        c.cropUsed = ply.cropRadius;
-        c.upUsed   = (int)ply.up;
-        return &c;
-    }
-    if (c.mesh.tris.empty() && !LoadNormalized(path, c.mesh)) {
-        g_meshCache.erase(path);
-        return nullptr;
-    }
-    return &c;
-}
-
-// How much of the shape a capture splat stands for: opacity x footprint.
-static float SplatWeight(const Splat& s) {
-    return s.opacity * s.scale.x * s.scale.y;
-}
-
-// Points spread over a capture the way MeshSampler spreads them over a mesh:
-// pick splats in proportion to their weight, then a random point inside each
-// picked splat's Gaussian.
-static std::vector<glm::vec3> SampleSplats(const std::vector<Splat>& splats, int count,
-                                           unsigned int seed) {
-    std::vector<double> w(splats.size());
-    for (size_t i = 0; i < splats.size(); ++i) w[i] = SplatWeight(splats[i]);
-    std::discrete_distribution<size_t> pick(w.begin(), w.end());
-    std::normal_distribution<float> gauss(0.0f, 1.0f);
-    std::mt19937 rng(seed);
-
-    std::vector<glm::vec3> pts(count);
-    for (glm::vec3& p : pts) {
-        const Splat& s = splats[pick(rng)];
-        glm::vec3 local(gauss(rng), gauss(rng), gauss(rng));
-        p = s.mean + s.rot * (s.scale * local);
-    }
-    return pts;
-}
-
 // Points on shape `index` (0 = the default blob, else meshPaths[index - 1]),
 // whatever kind of shape it is: blob samples, mesh surface samples, or points
 // drawn from a capture's splats. Empty if it can't be loaded.
@@ -1110,402 +1005,11 @@ static std::vector<glm::vec3> ParticleSamples(int index, int count, unsigned int
     }
     const std::string& path = Window::meshPaths[index - 1];
     if (IsCapture(path)) {
-        std::lock_guard<std::mutex> lock(g_meshCacheMutex);
-        SplatMeshCache* c = GetMeshCache(path, Window::plyOptions);
-        if (!c || c->splats.empty()) return {};
-        return SampleSplats(c->splats, count, seed);
+        return SampleSplatSource(path, Window::plyOptions, count, seed);
     }
     std::vector<Triangle> tris;
     if (!LoadNormalized(path, tris)) return {};
     return MeshSampler::Sample(tris, count);
-}
-
-// n of a capture's m splats, without replacement, in proportion to their
-// weight (weighted reservoir sampling: the n smallest -log(u) / w win). The
-// kept splats widen by sqrt(m / n), so n of them still cover what m did, but
-// at most 2x: captures are many splats thick, so they keep covering anyway,
-// and wider splats only blur.
-static std::vector<Splat> SubsampleSplats(const std::vector<Splat>& splats, int n,
-                                          float sizeMul, unsigned int seed) {
-    const size_t m = splats.size();
-    std::vector<int> order(m);
-    std::iota(order.begin(), order.end(), 0);
-    if ((size_t)n < m) {
-        std::mt19937 rng(seed);
-        std::uniform_real_distribution<float> uni(1e-7f, 1.0f);
-        std::vector<float> key(m);
-        for (size_t i = 0; i < m; ++i)
-            key[i] = -std::log(uni(rng)) / std::max(SplatWeight(splats[i]), 1e-12f);
-        std::nth_element(order.begin(), order.begin() + n, order.end(),
-                         [&](int a, int b) { return key[a] < key[b]; });
-        order.resize(n);
-    }
-
-    float widen = std::min(std::sqrt((float)m / (float)order.size()), 2.0f);
-    std::vector<Splat> out(order.size());
-    for (size_t k = 0; k < order.size(); ++k) {
-        Splat s = splats[order[k]];
-        s.scale *= sizeMul * glm::vec3(widen, widen, 1.0f);   // z is the thin axis
-        out[k] = s;
-    }
-    return out;
-}
-
-// The n splats a shape brings to the bake.
-static std::vector<Splat> BakeSplats(const SplatMeshCache& c, int n, float sizeMul, unsigned int seed) {
-    return c.capture ? SubsampleSplats(c.splats, n, sizeMul, seed)
-                     : SplatGenerator::FromMesh(c.mesh, n, sizeMul, seed);
-}
-
-// Typical splat radius among the n baked splats; sets the neighbour-search cell size.
-static float SplatRadius(const SplatMeshCache& c, const std::vector<Splat>& splats, float sizeMul) {
-    if (!c.capture) return sizeMul * SplatGenerator::BaseSigma(c.mesh.tris, (int)splats.size());
-    std::vector<float> r(splats.size());
-    for (size_t i = 0; i < splats.size(); ++i) r[i] = std::sqrt(splats[i].scale.x * splats[i].scale.y);
-    std::nth_element(r.begin(), r.begin() + r.size() / 2, r.end());
-    return r[r.size() / 2];
-}
-
-static void EnsureMixture(SplatMeshCache& c, int K, int samples) {
-    if (c.mixK == K && c.mixSamples == samples) return;
-    c.mix.Fit(c.capture ? SampleSplats(c.splats, samples, 7u) : MeshSampler::Sample(c.mesh.tris, samples), K);
-    c.mixK = K;
-    c.mixSamples = samples;
-}
-
-// Run f(a) and f(b) on two threads, or once if a and b are the same mesh
-// (they share one cache entry, so building it twice in parallel would race).
-template <typename F>
-static void ForBoth(SplatMeshCache& a, SplatMeshCache& b, F f) {
-    if (&a == &b) { f(a); return; }
-    auto job = std::async(std::launch::async, [&] { f(b); });
-    f(a);
-    job.get();
-}
-
-// Total squared distance of a matching y[i] -> b[perm[i]].
-static double MatchCost(const std::vector<glm::vec3>& y, const std::vector<glm::vec3>& b,
-                        const std::vector<int>& perm) {
-    return ParallelSum((int)y.size(), [&](int i) { return (double)Dist2(y[i], b[perm[i]]); });
-}
-
-// A point as the matching sees it: position, then colour times the colour
-// weight. With weight 0 the colour axes are flat and never split on, so the
-// matching is purely by position.
-using MatchPoint = std::array<float, 6>;
-
-static std::vector<MatchPoint> MatchPoints(const std::vector<glm::vec3>& pos,
-                                           const std::vector<glm::vec3>& color) {
-    std::vector<MatchPoint> pts(pos.size());
-    for (size_t i = 0; i < pos.size(); ++i)
-        pts[i] = { pos[i].x, pos[i].y, pos[i].z, color[i].x, color[i].y, color[i].z };
-    return pts;
-}
-
-// One-to-one matching by recursive median splits: split both point sets at
-// their median along the longest axis of the region, so each half of y gets
-// the same number of b points, and recurse. Small leaves are matched by
-// sorting along their longest axis (exact in 1D). Every b is used once.
-static void SplitMatch(const std::vector<MatchPoint>& y, const std::vector<MatchPoint>& b,
-                       int* iy, int* ib, int n, std::vector<int>& perm, int depth) {
-    MatchPoint lo, hi;
-    lo.fill(1e30f);
-    hi.fill(-1e30f);
-    for (int k = 0; k < n; ++k)
-        for (int d = 0; d < 6; ++d) {
-            lo[d] = std::min({ lo[d], y[iy[k]][d], b[ib[k]][d] });
-            hi[d] = std::max({ hi[d], y[iy[k]][d], b[ib[k]][d] });
-        }
-    int axis = 0;
-    for (int d = 1; d < 6; ++d)
-        if (hi[d] - lo[d] > hi[axis] - lo[axis]) axis = d;
-
-    if (n <= 16) {
-        std::sort(iy, iy + n, [&](int a, int c) { return y[a][axis] < y[c][axis]; });
-        std::sort(ib, ib + n, [&](int a, int c) { return b[a][axis] < b[c][axis]; });
-        for (int k = 0; k < n; ++k) perm[iy[k]] = ib[k];
-        g_bakeDone += n;
-        return;
-    }
-
-    int mid = n / 2;
-    std::nth_element(iy, iy + mid, iy + n, [&](int a, int c) { return y[a][axis] < y[c][axis]; });
-    std::nth_element(ib, ib + mid, ib + n, [&](int a, int c) { return b[a][axis] < b[c][axis]; });
-
-    if (depth < 4) {   // top levels run in parallel
-        auto job = std::async(std::launch::async, [&] {
-            SplitMatch(y, b, iy, ib, mid, perm, depth + 1);
-        });
-        SplitMatch(y, b, iy + mid, ib + mid, n - mid, perm, depth + 1);
-        job.get();
-    } else {
-        SplitMatch(y, b, iy, ib, mid, perm, depth + 1);
-        SplitMatch(y, b, iy + mid, ib + mid, n - mid, perm, depth + 1);
-    }
-}
-
-static std::vector<int> MedianSplitMatch(const std::vector<MatchPoint>& y,
-                                         const std::vector<MatchPoint>& b) {
-    const int n = (int)y.size();
-    std::vector<int> iy(n), ib(n), perm(n);
-    std::iota(iy.begin(), iy.end(), 0);
-    std::iota(ib.begin(), ib.end(), 0);
-    SplitMatch(y, b, iy.data(), ib.data(), n, perm, 0);
-    return perm;
-}
-
-// Local improvement: for each i, try swapping partners with the owners of
-// nearby b points; keep a swap when it lowers the total cost, squared
-// distance plus squared (weighted) colour difference. Candidates come from
-// the positions; yc / bc are the weighted colours (zero = position only).
-// Returns the number of passes run.
-static int RefineMatch(const std::vector<glm::vec3>& y, const std::vector<glm::vec3>& b,
-                       const std::vector<glm::vec3>& yc, const std::vector<glm::vec3>& bc,
-                       std::vector<int>& perm, float cellSize, int maxPasses) {
-    const int n = (int)y.size();
-    PointGrid grid;
-    grid.Build(b, cellSize);
-
-    std::vector<int> owner(n);
-    for (int i = 0; i < n; ++i) owner[perm[i]] = i;
-
-    int pass = 0;
-    for (; pass < maxPasses; ++pass) {
-        int swaps = 0;
-        for (int i = 0; i < n; ++i) {
-            grid.ForEachNear(y[i], [&](int j2) {   // candidate b point
-                int i2 = owner[j2];                // its current partner
-                int j  = perm[i];
-                if (i2 == i) return;
-                auto cost = [&](int a, int bi) { return Dist2(y[a], b[bi]) + Dist2(yc[a], bc[bi]); };
-                float before = cost(i, j)  + cost(i2, j2);
-                float after  = cost(i, j2) + cost(i2, j);
-                if (after < before - 1e-12f) {
-                    perm[i] = j2;  perm[i2] = j;
-                    owner[j2] = i; owner[j] = i2;
-                    ++swaps;
-                }
-            });
-        }
-        g_bakeDone++;
-        if (swaps == 0) { ++pass; break; }
-    }
-    return pass;
-}
-
-// How much the OT path stretches a splat's surface patch halfway, beyond what
-// the log-lerp of its end sizes already does. Under a linear map M the patch
-// spanned by unit tangents t1, t2 gets area |M t1 x M t2|: the area 2-form
-// pulled back by M, i.e. the wedge of the pushed tangents. Along the path
-// M_t = (1 - t) I + t J that area is a(t), with a(0) = 1. The log-lerp of the
-// end sizes already reaches sqrt(a(1)) halfway, so the extra linear size is
-//   s = sqrt(a(1/2) / sqrt(a(1)))
-// Clamped to [0.5, 2] so one badly stretched splat can't blow up.
-static float MidwayStretch(const glm::quat& rot, const Eigen::Matrix3d& J) {
-    glm::vec3 t1 = rot * glm::vec3(1, 0, 0);
-    glm::vec3 t2 = rot * glm::vec3(0, 1, 0);
-    Eigen::Vector3d u(t1.x, t1.y, t1.z);
-    Eigen::Vector3d v(t2.x, t2.y, t2.z);
-    Eigen::Matrix3d Mhalf = 0.5 * (Eigen::Matrix3d::Identity() + J);
-    double aHalf = (Mhalf * u).cross(Mhalf * v).norm();
-    double aEnd  = (J * u).cross(J * v).norm();
-    if (aEnd < 1e-12) return 1.0f;
-    double s = std::sqrt(aHalf / std::sqrt(aEnd));
-    return (float)std::clamp(s, 0.5, 2.0);
-}
-
-// A shape's own random seed for turning it into splats (stable per file).
-static unsigned int ShapeSeed(const std::string& path) {
-    unsigned int h = 2166136261u;
-    for (char c : std::filesystem::path(path).filename().string()) h = (h ^ (unsigned char)c) * 16777619u;
-    return 42u + h % 100000u;
-}
-
-static SplatBakeResult RunSplatBake(SplatBakeSettings st) {
-    SplatBakeResult res;
-    res.pathA = st.pathA;
-    res.pathB = st.pathB;
-    res.ply   = st.ply;
-    auto t0 = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> lock(g_meshCacheMutex);   // A and B live in the shared cache
-
-    SetBakeStage(0, 2);
-    SplatMeshCache* A = GetMeshCache(st.pathA, st.ply);
-    g_bakeDone++;
-    SplatMeshCache* B = GetMeshCache(st.pathB, st.ply);
-    g_bakeDone++;
-    res.loadMs = MsSince(t0);
-    if (!A || !B) return res;
-    if (A->capture) res.cleanedA = A->splats.size();
-    if (B->capture) res.cleanedB = B->splats.size();
-
-    // Same count on both shapes (a capture can't give more splats than it has);
-    // each shape sizes its own splats, so both ends are fully covered.
-    int count = st.splatCount;
-    if (A->capture) count = std::min(count, (int)A->splats.size());
-    if (B->capture) count = std::min(count, (int)B->splats.size());
-    // Seeds belong to the shape, not to its role: a shape between two steps
-    // of a timeline is the same splats at the end of one and the start of the
-    // next, so the steps join without a pop
-    std::vector<Splat> splatsA = BakeSplats(*A, count, st.sizeMul, ShapeSeed(st.pathA));
-    std::vector<Splat> splatsB = BakeSplats(*B, count, st.sizeMul, ShapeSeed(st.pathB));
-    const int n = (int)std::min(splatsA.size(), splatsB.size());
-    splatsA.resize(n);
-    splatsB.resize(n);
-    const float radiusA = SplatRadius(*A, splatsA, st.sizeMul);
-    const float radiusB = SplatRadius(*B, splatsB, st.sizeMul);
-
-    // A capture that lost splats to the subsample is shown in full at rest
-    // (up to kSplatMax, the most the GPU path is built for)
-    auto fullCapture = [&](const SplatMeshCache& c, unsigned int seed) {
-        std::vector<Splat> full;
-        if (!c.capture || c.splats.size() <= (size_t)n) return full;
-        if (c.splats.size() > (size_t)kSplatMax) return SubsampleSplats(c.splats, kSplatMax, st.sizeMul, seed);
-        full = c.splats;
-        for (Splat& s : full) s.scale *= st.sizeMul;
-        return full;
-    };
-    res.restA = fullCapture(*A, ShapeSeed(st.pathA) + 1u);
-    res.restB = fullCapture(*B, ShapeSeed(st.pathB) + 1u);
-
-    // Mixture fit on surface samples; K = 1 reproduces the original single map
-    SetBakeStage(1, 1);
-    ForBoth(*A, *B, [&](SplatMeshCache& c) { EnsureMixture(c, st.mixtureK, st.sampleCount); });
-
-    SetBakeStage(2, 1);
-    MixtureOTMap map = OptimalTransport::ComputeMixture(A->mix, B->mix, st.sinkhornEps, st.posteriorTemp);
-
-    // Coarse: the mixture map sends each A splat roughly where its part of A
-    // should go on B (keeps "which part goes where").
-    SetBakeStage(3, n);
-    std::vector<glm::vec3> y(n), bPos(n);
-    std::vector<double> detJ(n);
-    res.stretch.resize(n);
-    {
-        ParallelFor(n, [&](int i) {
-            Eigen::Matrix3d J;
-            OptimalTransport::ApplyMixture(map, splatsA[i].mean, y[i], J);
-            bPos[i] = splatsB[i].mean;
-            detJ[i] = J.determinant();   // volume form ratio: the Monge-Ampere factor
-            res.stretch[i] = MidwayStretch(splatsA[i].rot, J);
-        });
-        g_bakeDone = n;
-    }
-    if (n > 0) {
-        std::vector<double> d = detJ;
-        std::sort(d.begin(), d.end());
-        res.detMin = d.front();
-        res.detMed = d[d.size() / 2];
-        res.detMax = d.back();
-    }
-    // K = 1: one Gaussian map, so det J must equal sqrt(det Sigma_B / det Sigma_A)
-    if (st.mixtureK == 1 && !map.maps.empty()) {
-        double expect = std::sqrt(B->mix.components[0].covariance.determinant() /
-                                  A->mix.components[0].covariance.determinant());
-        std::cout << "[Splats] det J " << res.detMed << " vs closed form sqrt(det SB / det SA) "
-                  << expect << "\n";
-    }
-
-    // Fine: one-to-one matching of the mapped points to B's splats
-    const int maxPasses = 20;
-    SetBakeStage(4, n + maxPasses);
-    // Colour-aware: a colour difference of 1 (one full channel) costs as much
-    // as colorMatch * kColorUnits of distance (the shapes span about 2 units)
-    const float kColorUnits = 0.5f;
-    const float colorWeight = st.colorMatch * kColorUnits;
-    std::vector<glm::vec3> yColor(n), bColor(n);
-    for (int i = 0; i < n; ++i) {
-        yColor[i] = colorWeight * splatsA[i].color;
-        bColor[i] = colorWeight * splatsB[i].color;
-    }
-    std::vector<int> perm = MedianSplitMatch(MatchPoints(y, yColor), MatchPoints(bPos, bColor));
-    double splitCost = MatchCost(y, bPos, perm);
-    g_bakeDone = n;
-    float cell = 2.0f * radiusB;
-    int passes = RefineMatch(y, bPos, yColor, bColor, perm, cell, maxPasses);
-    double refinedCost = MatchCost(y, bPos, perm);
-    res.meanMatchDist = std::sqrt(refinedCost / n);
-
-    // Lower bound for reference: every mapped point to its nearest b point,
-    // ignoring the one-to-one constraint.
-    {
-        PointGrid g;
-        g.Build(bPos, cell);
-        double nn = ParallelSum(n, [&](int i) { return (double)Dist2(y[i], bPos[g.Nearest(y[i])]); });
-        res.nearestBound = std::sqrt(nn / n);
-    }
-
-    // Keyframes: start = A's real splats, end = the matched B splat, with its
-    // disk frame turned to stay close to the start frame (less spinning).
-    res.start = std::move(splatsA);
-    res.end.resize(n);
-    for (int i = 0; i < n; ++i) {
-        Splat e = splatsB[perm[i]];
-        e.rot = FrameFacing(e.rot * glm::vec3(0, 0, 1), res.start[i].rot);
-        res.end[i] = e;
-    }
-
-    // Cohesion: smooth each splat's displacement over A by heat flow (DEC:
-    // *0 du/dt = -d0^T *1 d0 u on the splats' neighbour graph), one implicit
-    // step. At runtime splats travel along this smooth field first, so
-    // neighbours move together as chunks, and only add their own correction
-    // near the end, so the endpoints stay exact. The heat time sets the chunk
-    // size in distance, so it's the same at every splat count (repeated
-    // neighbour averaging reached a fixed number of neighbours instead, so
-    // chunks shrank as the count grew).
-    const int kNN = kSplatNeighbors;
-    const double kChunkSigma = 0.07;   // chunk size (the shapes span about 2 units)
-    SetBakeStage(5, 3);
-    std::vector<glm::vec3> aPos(n);
-    for (int i = 0; i < n; ++i) aPos[i] = res.start[i].mean;
-    res.knn = NearestNeighbors(aPos, kNN, 2.0f * radiusA);
-    g_bakeDone++;
-
-    std::vector<glm::vec3> disp(n);
-    for (int i = 0; i < n; ++i) disp[i] = res.end[i].mean - res.start[i].mean;
-    {
-        Eigen::SparseMatrix<double> L;
-        Eigen::VectorXd mass;
-        SplatGraphLaplacian(aPos, res.knn, kNN, L, mass);
-        Eigen::MatrixXd d(n, 3);
-        for (int i = 0; i < n; ++i) d.row(i) = Eigen::RowVector3d(disp[i].x, disp[i].y, disp[i].z);
-        Eigen::MatrixXd smooth = HeatStep(L, mass, d, 0.5 * kChunkSigma * kChunkSigma);
-        res.smoothDisp.resize(n);
-        for (int i = 0; i < n; ++i)
-            res.smoothDisp[i] = glm::vec3((float)smooth(i, 0), (float)smooth(i, 1), (float)smooth(i, 2));
-    }
-    g_bakeDone++;
-
-    // Heat wave: when heat spreading from A's lowest splats (the pan) reaches
-    // each splat. Only needed when the Heat Wave slider is above 0.
-    res.waveCell = 2.0f * radiusA;
-    if (st.heatWave) res.delay = HeatWaveDelay(aPos, res.waveCell, kWaveSigma, kWaveSeedFraction);
-    g_bakeDone++;
-
-    // How differently neighbours move: mean |d_i - d_j| over neighbour pairs
-    auto neighborSpread = [&](const std::vector<glm::vec3>& d) {
-        return ParallelSum(n, [&](int i) {
-                double s = 0.0;
-                for (int k = 0; k < kNN; ++k) {
-                    int j = res.knn[(size_t)i * kNN + k];
-                    if (j >= 0) s += glm::length(d[i] - d[j]);
-                }
-                return s;
-            }) / ((double)n * kNN);
-    };
-    double rawSpread = neighborSpread(disp), smoothSpread = neighborSpread(res.smoothDisp);
-
-    SetBakeStage(6, 1);
-    res.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::cout << "[Splats] matching: split cost " << splitCost << " -> refined " << refinedCost
-              << " (" << passes << " passes), rms dist " << res.meanMatchDist
-              << " vs nearest-point bound " << res.nearestBound << "\n";
-    std::cout << "[Splats] neighbour displacement spread: raw " << rawSpread
-              << " -> smoothed " << smoothSpread << "\n";
-    std::cout << "[Splats] map volume ratio det J: min " << res.detMin << ", median " << res.detMed
-              << ", max " << res.detMax << "\n";
-    res.ok = true;
-    return res;
 }
 
 static std::future<std::vector<SplatBakeResult>> g_bakeFuture;   // one result per baked step
@@ -1657,7 +1161,10 @@ void Window::BakeSplatTimeline() {
         std::vector<SplatBakeResult> out;
         for (size_t i = 0; i < todo.size(); ++i) {
             g_segBaking = (int)i;
-            out.push_back(RunSplatBake(todo[i]));
+            out.push_back(RunSplatBake(todo[i], [](int stage,int done,int total) {
+                if(done==0) SetBakeStage(stage,total);
+                g_bakeDone=done;
+            }));
         }
         return out;
     });
@@ -1753,14 +1260,9 @@ static const int kCpuPreviewMax = 50000;   // the CPU path sorts every frame, so
 // Runs on a worker. Loads through the bake's cache, so the bake won't parse
 // the file again, and keeps at most maxCount splats.
 static CapturePreview LoadCapturePreview(std::string path, PlyLoadOptions ply, int maxCount) {
-    std::lock_guard<std::mutex> lock(g_meshCacheMutex);
     CapturePreview out;
     out.countKey = CaptureKey(path, ply);
-    SplatMeshCache* c = GetMeshCache(path, ply);
-    if (!c) return out;
-    out.cleaned = c->splats.size();
-    if (c->splats.size() > (size_t)maxCount) out.splats = SubsampleSplats(c->splats, maxCount, 1.0f, 42u);
-    else                                     out.splats = c->splats;
+    out.splats = LoadSplatPreview(path, ply, maxCount, out.cleaned);
     return out;
 }
 
@@ -2645,14 +2147,18 @@ static void PropLabel(const char* label, const char* tooltip) {
 static void PlaceToolWindow(bool project) {
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     static ImVec2 lastDisplay[2] = {ImVec2(-1, -1), ImVec2(-1, -1)};
+    static bool lastSplats[2] = {false,false};
+    const bool splats=Window::renderMode==RenderMode::Splats;
+    bool& previousSplats=lastSplats[project?1:0];
     ImVec2& last = lastDisplay[project ? 1 : 0];
-    const ImGuiCond cond = display.x != last.x || display.y != last.y
+    const ImGuiCond cond = display.x != last.x || display.y != last.y || previousSplats!=splats
         ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
     last = display;
+    previousSplats=splats;
     const float margin = 10.0f;
     const float available = std::max(1.0f, display.y - 3.0f * margin);
     const float width = std::min(400.0f, display.x * 0.4f);
-    const float exportHeight = std::min(7.0f * ImGui::GetFrameHeightWithSpacing() +
+    const float exportHeight = std::min((splats?9.0f:7.0f) * ImGui::GetFrameHeightWithSpacing() +
         2.0f * ImGui::GetStyle().WindowPadding.y, available * 0.5f);
     const float animationHeight = available - exportHeight;
     ImGui::SetNextWindowPos(ImVec2(display.x - margin,
@@ -2939,10 +2445,19 @@ void Window::DrawDirectorGUI() {
 
 // UI adapters over the headless project/export library.
 static MorphProject CaptureProject() {
-    if (Window::renderMode != RenderMode::TriangleMorph || !TimelineBakeable())
-        throw std::runtime_error("Choose Topology mode and mesh shapes before saving or exporting.");
+    bool splats=Window::renderMode==RenderMode::Splats;
+    if ((!splats && Window::renderMode!=RenderMode::TriangleMorph) || Window::timeline.keys.size()<2)
+        throw std::runtime_error("Choose Topology or Splats mode and source shapes first.");
+    for (int key:Window::timeline.keys)
+        if (key<=0 || key>int(Window::meshPaths.size())) throw std::runtime_error("Select a source file for every timeline key.");
+    if (!splats && !TimelineBakeable()) throw std::runtime_error("Topology projects require mesh sources.");
     MorphProject p;
-    p.bake=SegmentSettings(0); p.sampling=g_exportSampling;
+    p.mode=splats?MorphProject::Mode::Splats:MorphProject::Mode::Topology;
+    if(splats) p.splats=SplatSettings(0,TimelineSplatCount());
+    else p.bake=SegmentSettings(0);
+    p.splatAreaPreserve=Window::splatAreaPreserve; p.splatDcOnly=g_exportDcOnly;
+    p.splatShDegree=SplatRenderer::shDegree;
+    p.sampling=g_exportSampling;
     p.sampling.rigid=Window::rigidInBetweens; p.exportScale=g_exportScale;
     p.origin=Window::director.origin; p.hasOrigin=Window::director.hasOrigin;
     p.loop=Window::loopPlayback; p.selected=Window::timeline.selected;
@@ -2972,7 +2487,7 @@ bool Window::LoadMorphProject(const std::string& path,std::string& error) {
     if (morphBaking||splatBaking) {error="Wait for the current bake to finish.";return false;}
     MorphProject p;
     if (!::LoadProject(path,p,error)) return false;
-    StopAllMorphs(); renderMode=RenderMode::TriangleMorph;
+    StopAllMorphs(); renderMode=p.mode==MorphProject::Mode::Splats?RenderMode::Splats:RenderMode::TriangleMorph;
     std::unordered_map<std::string,int> ids;
     for (const auto& asset:p.assets) {
         int key=0;
@@ -2997,6 +2512,14 @@ bool Window::LoadMorphProject(const std::string& path,std::string& error) {
     meshRenderer->diffuseColor=p.bake.fallbackColor*p.bake.fallbackColor;
     g_projectSeed=p.bake.seed;g_exportSampling=p.sampling;g_exportScale=p.exportScale;
     rigidInBetweens=p.sampling.rigid;loopPlayback=p.loop;
+    if(p.mode==MorphProject::Mode::Splats) {
+        splatCount=p.splats.splatCount; sampleCount=p.splats.sampleCount; mixtureK=p.splats.mixtureK;
+        splatSizeMul=p.splats.sizeMul; sinkhornEps=p.splats.sinkhornEps; posteriorTemp=p.splats.posteriorTemp;
+        colorMatch=p.splats.colorMatch; plyOptions=p.splats.ply;
+    }
+    splatAreaPreserve=p.splatAreaPreserve;g_exportDcOnly=p.splatDcOnly;
+    SplatRenderer::shDegree=p.splatShDegree;
+    g_splatSegs.clear();g_splatSegKeys.clear();g_activeSplatSeg=-1;g_splatBoundSeg=-1;g_bakedSplatKey.clear();
     autoQuality=false; // A loaded project owns its resolved bake settings.
     meshIndexA=timeline.keys.front();meshIndexB=timeline.keys[1];
     g_segResults.clear();g_segKeys.clear();g_activeSeg=-1;g_bakedMorphKey.clear();g_directorBoundToPreview=false;
@@ -3004,36 +2527,53 @@ bool Window::LoadMorphProject(const std::string& path,std::string& error) {
 }
 
 void Window::DrawProjectGUI() {
-    static char projectPath[1024]="out/morph.gcproject",exportPath[1024]="out/morph.glb";
+    static std::string projectPath="out/morph.gcproject",glbPath="out/morph.glb",splatPath="out/morph.gcsplat";
+    const bool splats=Window::renderMode==RenderMode::Splats;
+    auto& exportPath=splats?splatPath:glbPath;
     struct Notice { std::string text, details; };
     static Notice status;
     static std::future<Notice> pending;
     bool busy=pending.valid();
     if (busy&&pending.wait_for(std::chrono::seconds(0))==std::future_status::ready) {status=pending.get();busy=false;}
+    g_projectExportBusy = busy;
     PlaceToolWindow(true);
     if (!ImGui::Begin("Project & Export")) {
         ImGui::End();
         return;
     }
+    if (ImGui::Button("Form state machine...", ImVec2(-1.0f, 0.0f))) FormPreview::Open();
+    ImGui::SetItemTooltip("Prepare named forms once, preview direct transitions, and export a reusable library.");
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("Project");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(-1.0f);
-    ImGui::InputText("##projectfile",projectPath,sizeof(projectPath));
-    ImGui::SetItemTooltip("Project file: %s", projectPath);
+    ImGui::InputText("##projectfile",projectPath.data(),projectPath.size()+1,ImGuiInputTextFlags_ReadOnly);
+    ImGui::SetItemTooltip("%s\nChoose a file with Save or Load.", projectPath.c_str());
     ImGui::BeginDisabled(Window::morphBaking||Window::splatBaking);
     float buttonWidth = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-    if (ImGui::Button("Save", ImVec2(buttonWidth, 0))) {
-        std::string error;
-        status=Window::SaveMorphProject(projectPath,error)
-            ? Notice{"Saved", projectPath} : Notice{"Save failed", error};
+    if (ImGui::Button("Save...", ImVec2(buttonWidth, 0))) {
+        try {
+            if (auto path=PickFile(glfwGetCurrentContext(),FilePick::SaveProject,projectPath)) {
+                std::string error;
+                if (Window::SaveMorphProject(*path,error)) {
+                    projectPath=*path;
+                    status={"Saved",projectPath};
+                } else status={"Save failed",error};
+            }
+        } catch(const std::exception& e) {status={"Save failed",e.what()};}
     }
-    ImGui::SetItemTooltip("Save the timeline and settings");
+    ImGui::SetItemTooltip("Choose where to save the project");
     ImGui::SameLine();
-    if (ImGui::Button("Load", ImVec2(buttonWidth, 0))) {
-        std::string error;
-        status=Window::LoadMorphProject(projectPath,error)
-            ? Notice{"Loaded", projectPath} : Notice{"Load failed", error};
+    if (ImGui::Button("Load...", ImVec2(buttonWidth, 0))) {
+        try {
+            if (auto path=PickFile(glfwGetCurrentContext(),FilePick::LoadProject,projectPath)) {
+                std::string error;
+                if (Window::LoadMorphProject(*path,error)) {
+                    projectPath=*path;
+                    status={"Loaded",projectPath};
+                } else status={"Load failed",error};
+            }
+        } catch(const std::exception& e) {status={"Load failed",e.what()};}
     }
     ImGui::SetItemTooltip("Open a .gcproject file");
     ImGui::EndDisabled();
@@ -3041,11 +2581,11 @@ void Window::DrawProjectGUI() {
     ImGui::Separator();
 
     ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("GLB");
+    ImGui::TextDisabled(splats?"Splats":"GLB");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(-1.0f);
-    ImGui::InputText("##glbfile",exportPath,sizeof(exportPath));
-    ImGui::SetItemTooltip("GLB destination: %s", exportPath);
+    ImGui::InputText("##glbfile",exportPath.data(),exportPath.size()+1,ImGuiInputTextFlags_ReadOnly);
+    ImGui::SetItemTooltip("%s\nChoose a destination with Export.", exportPath.c_str());
     const float gap = ImGui::GetStyle().ItemSpacing.x;
     const float half = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
     ImGui::AlignTextToFramePadding();
@@ -3060,24 +2600,42 @@ void Window::DrawProjectGUI() {
     ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputFloat("##exportscale",&g_exportScale,0,0,"%.3g");
     ImGui::SetItemTooltip("Uniform size multiplier in the exported scene");
+    if(splats) {
+        ImGui::Checkbox("Base color only (discard SH)",&g_exportDcOnly);
+        ImGui::SetItemTooltip("Required for captures with view-dependent color. Mesh-generated splats do not need this.");
+        if(!Window::timeline.segs.empty()) {
+            double frames=std::ceil(Window::timeline.segs[Window::timeline.selected].duration*g_exportSampling.fps)+1;
+            ImGui::TextDisabled("%.1f MiB / 512 MiB limit",(64+frames*(4+56.0*TimelineSplatCount()))/(1024*1024));
+            ImGui::SetItemTooltip("Estimated size for the selected step. Lower Advanced > Splats, FPS, or duration to reduce it.\nStart with 5,000 splats for the Godot example (50,000 maximum).");
+        }
+    }
     ImGui::BeginDisabled(busy||Window::morphBaking||Window::splatBaking);
-    if (ImGui::Button(busy ? "Exporting...###export" : "Export GLB###export", ImVec2(-1.0f, 0.0f))) {
+    if (ImGui::Button(busy ? "Exporting...###export" : splats ? "Export splats...###export" : "Export GLB...###export", ImVec2(-1.0f, 0.0f))) {
         try {
-            auto p=CaptureProject();std::string path=exportPath;
-            if (std::filesystem::u8path(path).extension()!=".glb") throw std::runtime_error("Export filename must end in .glb");
-            auto parent=std::filesystem::u8path(path).parent_path();if(!parent.empty())std::filesystem::create_directories(parent);
-            pending=std::async(std::launch::async,[p,path] {
-                try {
-                    auto r=ExportProjectGLB(p,p.selected,path);
-                    return Notice{"Exported", path + "\n" + std::to_string(r.targets) +
-                        " targets, " + std::to_string(r.bytes/1024) + " KiB"};
-                } catch(const std::exception& e) {return Notice{"Export failed", e.what()};}
-            });
-            status={};
+            auto p=CaptureProject();
+            if (auto selected=PickFile(glfwGetCurrentContext(),splats?FilePick::ExportSplats:FilePick::ExportGlb,exportPath)) {
+                exportPath=*selected;
+                pending=std::async(std::launch::async,[p,path=*selected] {
+                    try {
+                        if(p.mode==MorphProject::Mode::Splats) {
+                            auto r=ExportProjectSplats(p,p.selected,path);
+                            std::string details=path+"\n"+std::to_string(r.splats)+" splats, "+std::to_string(r.frames)+" frames, "+std::to_string(r.bytes/1024)+" KiB";
+                            for(const auto& warning:r.warnings) details+="\n"+warning;
+                            return Notice{"Exported",details};
+                        }
+                        auto r=ExportProjectGLB(p,p.selected,path);
+                        return Notice{"Exported", path + "\n" + std::to_string(r.targets) +
+                            " targets, " + std::to_string(r.bytes/1024) + " KiB"};
+                    } catch(const std::exception& e) {return Notice{"Export failed", e.what()};}
+                });
+                g_projectExportBusy = true;
+                status={};
+            }
         } catch(const std::exception& e){status={"Export failed",e.what()};}
     }
     ImGui::EndDisabled();
-    ImGui::SetItemTooltip("Export step %d as GLB.\nShared topology, fitted endpoints, start appearance.\nBounce includes settling time.", Window::timeline.selected + 1);
+    if(splats) ImGui::SetItemTooltip("Export step %d as .gcsplat for the Godot splat example.",Window::timeline.selected+1);
+    else ImGui::SetItemTooltip("Export step %d as GLB.\nShared topology, fitted endpoints, start appearance.\nBounce includes settling time.", Window::timeline.selected + 1);
     if(!status.text.empty()) {
         ImGui::TextUnformatted(status.text.c_str());
         ImGui::SetItemTooltip("%s",status.details.c_str());

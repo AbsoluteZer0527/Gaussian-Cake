@@ -179,6 +179,7 @@ GlbExportReport ExportGLB(const std::string& path,const TrueMorphResult& baked,
 }
 
 GlbExportReport ExportProjectGLB(const MorphProject& p,size_t segment,const std::string& path,const BakeProgress& progress) {
+    if(p.mode!=MorphProject::Mode::Topology) throw std::runtime_error("Use .gcsplat export for a Splats project");
     std::string error; if(!ValidateProject(p,error)) throw std::runtime_error(error);
     const auto destination=std::filesystem::weakly_canonical(std::filesystem::u8path(path));
     for(const auto& a:p.assets) {

@@ -1,0 +1,102 @@
+[gd_scene load_steps=9 format=3]
+
+[ext_resource type="Script" path="res://splat_preview.gd" id="1"]
+[ext_resource type="Script" path="res://splat_player.gd" id="2"]
+
+[sub_resource type="Environment" id="Environment_stage"]
+background_mode = 1
+background_color = Color(0.035, 0.045, 0.07, 1)
+ambient_light_source = 3
+ambient_light_color = Color(0.8, 0.85, 1, 1)
+ambient_light_energy = 0.4
+
+[sub_resource type="StandardMaterial3D" id="Material_floor"]
+albedo_color = Color(0.14, 0.18, 0.24, 1)
+roughness = 1.0
+
+[sub_resource type="BoxMesh" id="Mesh_floor"]
+material = SubResource("Material_floor")
+size = Vector3(6, 0.12, 6)
+
+[sub_resource type="StandardMaterial3D" id="Material_marker"]
+albedo_color = Color(0.22, 0.7, 0.65, 1)
+roughness = 1.0
+
+[sub_resource type="BoxMesh" id="Mesh_marker"]
+material = SubResource("Material_marker")
+size = Vector3(0.18, 0.8, 0.18)
+
+[sub_resource type="CylinderMesh" id="Mesh_back"]
+material = SubResource("Material_marker")
+top_radius = 0.14
+bottom_radius = 0.14
+height = 1.5
+
+[node name="SplatPreview" type="Node3D"]
+script = ExtResource("1")
+
+[node name="Splats" type="MultiMeshInstance3D" parent="."]
+unique_name_in_owner = true
+script = ExtResource("2")
+cache_path = "res://morph.gcsplat"
+
+[node name="CameraRig" type="Node3D" parent="."]
+unique_name_in_owner = true
+
+[node name="Camera" type="Camera3D" parent="CameraRig"]
+unique_name_in_owner = true
+position = Vector3(0, 0.65, 4.5)
+rotation = Vector3(-0.13, 0, 0)
+current = true
+size = 3.6
+near = 0.05
+
+[node name="Stage" type="Node3D" parent="."]
+
+[node name="Floor" type="MeshInstance3D" parent="Stage"]
+position = Vector3(0, -1.12, 0)
+mesh = SubResource("Mesh_floor")
+
+[node name="FrontDepthMarker" type="MeshInstance3D" parent="Stage"]
+position = Vector3(0.62, -0.66, 0.8)
+mesh = SubResource("Mesh_marker")
+
+[node name="BackDepthMarker" type="MeshInstance3D" parent="Stage"]
+position = Vector3(-0.7, -0.25, -0.7)
+mesh = SubResource("Mesh_back")
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+rotation = Vector3(-0.6, -0.5, 0)
+light_energy = 0.9
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Environment_stage")
+
+[node name="UI" type="CanvasLayer" parent="."]
+
+[node name="Controls" type="VBoxContainer" parent="UI"]
+offset_left = 24.0
+offset_top = 24.0
+offset_right = 660.0
+offset_bottom = 128.0
+theme_override_constants/separation = 10
+
+[node name="Title" type="Label" parent="UI/Controls"]
+theme_override_font_sizes/font_size = 24
+text = "Gaussian Cake · animated splat export"
+
+[node name="Instructions" type="Label" parent="UI/Controls"]
+text = "Space: play / pause    ← →: orbit    O: perspective / orthographic"
+
+[node name="Timeline" type="HSlider" parent="UI/Controls"]
+unique_name_in_owner = true
+max_value = 1.0
+step = 0.001
+editable = false
+
+[node name="Status" type="Label" parent="UI/Controls"]
+unique_name_in_owner = true
+text = "Loading splat cache…"
+autowrap_mode = 2
+
+[connection signal="value_changed" from="UI/Controls/Timeline" to="." method="_scrub"]

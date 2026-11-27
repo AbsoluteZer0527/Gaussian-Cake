@@ -33,6 +33,7 @@ const uint kShWords = 23u;
 uniform uint  count;
 uniform vec3  camPos;
 uniform int   shDegree;   // 0 = no view-dependent colour (or no buffer bound)
+uniform int   linearColorInput; // form-library colors are linear, legacy colors are display RGB
 uniform float e;          // eased time
 uniform float sizeMul;    // scales every splat (a capture shown at rest)
 uniform float stretchOn;  // 1 = apply the per-splat area stretch, 0 = ignore it
@@ -177,6 +178,8 @@ void main() {
         colorB = max(colorB + EvalSH((i * 2u + 1u) * kShWords, QuatToMat(k.rotB) * local), 0.0);
     }
     vec3 color = clamp(mix(colorA, colorB, ei), 0.0, 1.0);
+    if (linearColorInput != 0)
+        color = mix(12.92*color, 1.055*pow(color,vec3(1.0/2.4))-0.055, step(vec3(0.0031308),color));
 
     // Sigma = (R S)(R S)^T
     mat3 M = Rt * mat3(scale.x, 0.0, 0.0, 0.0, scale.y, 0.0, 0.0, 0.0, scale.z);

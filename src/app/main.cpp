@@ -1,4 +1,5 @@
 #include "Window.h"
+#include "FormLibraryPreview.h"
 #include "DirectorWidgets.h"
 #include "core.h"
 #include <cstdio>
@@ -78,6 +79,8 @@ void print_versions() {
 //        [--click x,y] (repeatable: a click of the tool at that pixel, after the bake, at time 0)
 // Bakes A -> B, then saves <prefix>_t<time>.ppm for every time and exits.
 struct ScriptArgs {
+    std::string formProject, formTarget;
+    bool formRefine = false;
     std::string shot, mode, a, b, method, transport;
     std::vector<std::string> keys;          // Morph Director timeline (overrides a / b)
     std::string style, tool;
@@ -100,6 +103,9 @@ static bool ParseArgs(int argc, char** argv, ScriptArgs& args) {
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string key = argv[i], val = argv[i + 1];
         if      (key == "--shot")      args.shot = val;
+        else if (key == "--form-project") args.formProject = val;
+        else if (key == "--form-target") args.formTarget = val;
+        else if (key == "--form-refine") args.formRefine = val == "1";
         else if (key == "--mode")      args.mode = val;
         else if (key == "--a")         args.a = val;
         else if (key == "--b")         args.b = val;
@@ -325,6 +331,25 @@ static int RunUiTest(GLFWwindow* window) {
             report("failed load preserves project", rejected && tl.segs[0].duration == duration, error);
         }
     }
+    // Splats use the same project workflow, including resolved quality and capture settings.
+    {
+        Window::renderMode=RenderMode::Splats;
+        Window::autoQuality=false;
+        Window::splatCount=512;Window::sampleCount=321;Window::mixtureK=3;
+        Window::splatSizeMul=0.75f;Window::colorMatch=0.6f;Window::splatAreaPreserve=false;
+        Window::plyOptions.up=PlyLoadOptions::Up::AsIs;Window::plyOptions.cropRadius=2.0f;
+        std::string error;
+        bool saved=Window::SaveMorphProject("ui_splats.gcproject",error);
+        report("save splat project",saved,error);
+        Window::renderMode=RenderMode::TriangleMorph;
+        Window::splatCount=999;Window::splatSizeMul=2;Window::splatAreaPreserve=true;
+        bool loaded=Window::LoadMorphProject("ui_splats.gcproject",error);
+        Frame(window);
+        report("load splat project",loaded&&Window::renderMode==RenderMode::Splats&&
+            Window::splatCount==512&&Window::sampleCount==321&&Window::mixtureK==3&&
+            Window::splatSizeMul==0.75f&&Window::colorMatch==0.6f&&!Window::splatAreaPreserve&&
+            Window::plyOptions.up==PlyLoadOptions::Up::AsIs&&Window::plyOptions.cropRadius==2.0f&&!Window::autoQuality,error);
+    }
     std::cout << "[UiTest] " << (failed ? std::to_string(failed) + " failed" : "all passed") << "\n";
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
@@ -508,6 +533,34 @@ int main(int argc, char** argv) {
     if (!Window::initializeProgram()) exit(EXIT_FAILURE);
     // Initialize objects/pointers for rendering; exit if initialization fails.
     if (!Window::initializeObjects()) exit(EXIT_FAILURE);
+
+    if (!script.formProject.empty()) {
+        try {
+            FormPreview::Load(script.formProject);
+            FormPreview::SetSplats(script.mode == "splats");
+            FormPreview::SetRefined(script.formRefine);
+            Cam->SetDistance(script.distance > 0 ? script.distance : 4.5f);
+            if (script.azimuth > -999) Cam->SetAzimuth(script.azimuth);
+            if (!script.formTarget.empty()) FormPreview::MorphTo(script.formTarget);
+            if (!script.shot.empty()) {
+                FormPreview::WaitForTransport();
+                for (float t : script.times) {
+                    FormPreview::Seek(t);
+                    for (int i=0;i<3;++i) Frame(window);
+                    char suffix[64]; snprintf(suffix,sizeof(suffix),"_t%.2f.ppm",t);
+                    Window::screenshotPath=script.shot+suffix;
+                    Frame(window);
+                }
+                std::cout << "[Forms] GPU preview capture complete\n";
+                Window::cleanUp(); glfwDestroyWindow(window); glfwTerminate();
+                return EXIT_SUCCESS;
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "[Forms] " << e.what() << '\n';
+            Window::cleanUp(); glfwDestroyWindow(window); glfwTerminate();
+            return EXIT_FAILURE;
+        }
+    }
 
     if (!script.shot.empty() || !script.bench.empty() || script.uitest) {
         int code = RunScript(window, script);

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -110,7 +111,7 @@ private:
 
 bool Open(const std::string& path, std::ifstream& in, Format& format,
           std::vector<Element>& elements, std::string& error) {
-    in.open(path, std::ios::binary);
+    in.open(std::filesystem::u8path(path), std::ios::binary);
     if (!in) { error = "cannot open"; return false; }
     return ReadHeader(in, format, elements, error);
 }

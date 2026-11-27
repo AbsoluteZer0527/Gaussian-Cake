@@ -6,6 +6,7 @@
 // stb_image is a single header: exactly one .cpp defines this before
 // including it, which compiles the implementation in.
 #define STB_IMAGE_IMPLEMENTATION
+#define STBI_WINDOWS_UTF8
 #include "stb_image.h"
 
 bool Texture::LoadFile(const std::string& path) {

@@ -1,13 +1,17 @@
 # Projects and Godot export
 
-Save an editable morph as a `.gcproject` file. Export its animation as a `.glb`
-file to play it in Godot.
+Save an editable morph as a `.gcproject` file. Export a Topology animation as
+`.glb`, or a Splats animation as `.gcsplat`, to play it in Godot. For the splat
+workflow and editable example scene, see [Animated splats](ANIMATED_SPLATS.md).
 
 ## Save your work
 
-1. Choose **Topology** mode and add your meshes to the **Animation** timeline.
-2. In **Project & Export**, enter a `.gcproject` path next to **Project**.
-3. Click **Save**. Use **Load** to open a saved project.
+1. Choose **Topology** or **Splats** mode and add your sources to the **Animation** timeline.
+2. In **Project & Export**, click **Save...** and choose a folder and filename.
+3. Use **Load...** to browse for a saved `.gcproject` file.
+
+The picker remembers your last location and adds the file extension for you.
+Cancel closes the picker without changing your project or path.
 
 The project keeps your timeline, styles, easing, pins, timing paint, spread
 origin, bake settings, and export options. It references the source meshes;
@@ -19,12 +23,12 @@ when moving it to another folder or computer.
 Export controls sit directly below Save and Load in the same window.
 
 1. Select the step you want to export in **Animation**.
-2. Enter a destination next to **GLB**, such as `out/morph.glb`.
-3. Start with **FPS = 30** and **Scale = 1**, then click **Export GLB**.
+2. Start with **FPS = 30** and **Scale = 1**.
+3. Click **Export GLB...**, choose the destination, and save.
 
 The button shows **Exporting...** while it works. Hover over the final status
-for the saved path or error details. Relative paths start from the folder where
-you launched Gaussian Cake.
+for the saved path or error details. The selected paths are shown in the window;
+you do not need to type them. Existing files ask for confirmation before replacement.
 
 Export requires **shared topology**: one connected mesh must be able to reshape
 into the other without changing its holes or connectivity. Use the Auto or
@@ -106,6 +110,10 @@ Visual Studio puts the CLI in `build/core-only/Release/gc_cli.exe`.
 Single-configuration generators put it directly in `build/core-only`
 as `gc_cli` or `gc_cli.exe`.
 
+Desktop file pickers use the Windows Common Item Dialog, AppleScript on macOS,
+or an installed Zenity-compatible helper or KDialog on Linux. These are not
+needed for the headless build or CLI.
+
 ### Useful CLI options
 
 ```powershell
@@ -122,8 +130,8 @@ size; `0` keeps every sample.
 
 | Target | Purpose | Main functions |
 |---|---|---|
-| `gc_core` | Mesh loading, baking, and CPU playback | `RunTrueMorphBake`, `EvaluateSharedMorph`, `SampleSharedMorph` |
-| `gc_io` | Project files and GLB export | `SaveProject`, `LoadProject`, `ExportProjectGLB` |
+| `gc_core` | Source loading, mesh/splat baking, CPU playback | `RunTrueMorphBake`, `RunSplatBake`, `EvaluateSharedMorph`, `EvaluateSplatMorph` |
+| `gc_io` | Project files, GLB and animated splat export | `SaveProject`, `LoadProject`, `ExportProjectGLB`, `ExportProjectSplats` |
 | `gc_gl` | OpenGL rendering | Used by the desktop app, `menv` |
 
 The editor and exporter share the same CPU morphing code. Bake progress callbacks
@@ -132,7 +140,7 @@ runtime baking through a GDExtension is not included.
 
 ### Format and limits
 
-- **Project files:** versioned JSON with stable asset IDs and relative paths where
+- **Project files:** version 2 JSON (version 1 still loads), with stable asset IDs and relative paths where
   possible. They also preserve loop/selection state and the random seed. Loading
   keeps the saved quality settings. Failed loads leave the current project intact;
   saves and exports replace the destination only after a complete write.

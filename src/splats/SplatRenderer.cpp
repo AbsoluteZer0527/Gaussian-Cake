@@ -334,6 +334,7 @@ void SplatRenderer::DrawMorph(float e, float sizeMul, float stretchOn,
     glUniform2fv(glGetUniformLocation(progPrep, "viewport"), 1, glm::value_ptr(viewport));
     glUniform3fv(glGetUniformLocation(progPrep, "camPos"), 1, glm::value_ptr(glm::vec3(glm::inverse(view)[3])));
     glUniform1i(glGetUniformLocation(progPrep, "shDegree"), shBuf ? shDegree : 0);
+    glUniform1i(glGetUniformLocation(progPrep, "linearColorInput"), linearColorInput ? 1 : 0);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, shBuf);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, keyframeBuf);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, prepBuf);

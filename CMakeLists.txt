@@ -44,6 +44,9 @@ add_library(gc_core STATIC
     src/morph/RigidInterp.cpp
     src/splats/SplatGenerator.cpp
     src/splats/SplatHeat.cpp
+    src/splats/SplatBake.cpp
+    src/splats/SplatPlayback.cpp
+    src/splats/FormTransport.cpp
     src/particles/Particle.cpp
     src/director/MorphCurve.cpp
     src/director/MorphStyle.cpp
@@ -54,12 +57,16 @@ add_library(gc_core STATIC
     src/mesh/CornerUV.cpp
     src/morph/MorphBake.cpp
     src/morph/MorphPlayback.cpp
+    src/morph/FormLibrary.cpp
 )
 target_link_libraries(gc_core PUBLIC gc_settings)
-add_library(gc_io STATIC src/io/Project.cpp src/io/GlbExporter.cpp src/io/AtomicFile.cpp)
+add_library(gc_io STATIC src/io/Project.cpp src/io/GlbExporter.cpp src/io/SplatExporter.cpp src/io/FormLibraryIO.cpp src/io/FormTransportIO.cpp src/io/AtomicFile.cpp)
 target_link_libraries(gc_io PUBLIC gc_core)
 add_executable(gc_cli src/cli/main.cpp)
 target_link_libraries(gc_cli PRIVATE gc_io)
+if(MINGW)
+    target_link_options(gc_cli PRIVATE -municode)
+endif()
 
 if(GC_BUILD_APP)
     find_package(OpenGL REQUIRED)
@@ -115,11 +122,17 @@ if(GC_BUILD_APP)
         src/app/Window.cpp
         src/app/Camera.cpp
         src/app/PerfModel.cpp
+        src/app/FilePicker.cpp
+        src/app/FormStateGraph.cpp
+        src/app/FormLibraryPreview.cpp
         src/director/DirectorWidgets.cpp
         ${IMGUI_SOURCES}
     )
     target_include_directories(menv PRIVATE src/app ${IMGUI_DIR})
     target_link_libraries(menv PRIVATE gc_gl gc_io)
+    if(WIN32)
+        target_link_libraries(menv PRIVATE ole32 shell32 uuid)
+    endif()
     add_custom_target(CopyShaders ALL COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${PROJECT_SOURCE_DIR}/shaders" "${CMAKE_BINARY_DIR}/shaders")
     add_dependencies(menv CopyShaders)
@@ -141,4 +154,28 @@ if(GC_BUILD_TESTS)
     add_executable(gc_export_tests tests/export_tests.cpp)
     target_link_libraries(gc_export_tests PRIVATE gc_io)
     add_test(NAME gc_export_tests COMMAND gc_export_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    add_executable(gc_splat_export_tests tests/splat_export_tests.cpp)
+    target_link_libraries(gc_splat_export_tests PRIVATE gc_io)
+    add_test(NAME gc_splat_export_tests COMMAND gc_splat_export_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    add_executable(gc_form_library_tests tests/form_library_tests.cpp)
+    target_link_libraries(gc_form_library_tests PRIVATE gc_io)
+    add_test(NAME gc_form_library_tests COMMAND gc_form_library_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    add_executable(gc_form_transport_tests tests/form_transport_tests.cpp)
+    target_link_libraries(gc_form_transport_tests PRIVATE gc_io)
+    target_compile_definitions(gc_form_transport_tests PRIVATE
+        GC_FORM_TRANSPORT_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}/form_transport_test_data")
+    add_test(NAME gc_form_transport_tests COMMAND gc_form_transport_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set(GC_GODOT_EXECUTABLE "" CACHE FILEPATH "Optional Godot 4 executable for cross-language cache tests")
+    if(GC_GODOT_EXECUTABLE)
+        add_test(NAME gc_godot_splat_reader COMMAND "${GC_GODOT_EXECUTABLE}" --headless
+            --path "${CMAKE_SOURCE_DIR}/examples/godot" --script res://verify_splats.gd
+            --log-file "${CMAKE_BINARY_DIR}/godot-splat-test.log" --
+            "--cache=${CMAKE_BINARY_DIR}/splat_test_data/clip.gcsplat")
+        set_tests_properties(gc_godot_splat_reader PROPERTIES DEPENDS gc_splat_export_tests)
+        add_test(NAME gc_godot_splat_scene COMMAND "${GC_GODOT_EXECUTABLE}" --headless
+            --path "${CMAKE_SOURCE_DIR}/examples/godot" --script res://verify_splat_scene.gd
+            --log-file "${CMAKE_BINARY_DIR}/godot-splat-scene-test.log" --
+            "--cache=${CMAKE_BINARY_DIR}/splat_test_data/clip.gcsplat")
+        set_tests_properties(gc_godot_splat_scene PROPERTIES DEPENDS gc_splat_export_tests)
+    endif()
 endif()
