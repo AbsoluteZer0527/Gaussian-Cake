@@ -1,4 +1,5 @@
 #include "MeshFitter.h"
+#include "GeometryTools.h"
 #include "MeshSampler.h"
 #include "Parallel.h"
 #include "Laplacian.h"
@@ -121,6 +122,16 @@ std::vector<glm::vec3> MeshFitter::Fit(const IndexedMesh& tmpl,
     std::vector<int> sampleTri;
     std::vector<glm::vec3> samples = MeshSampler::Sample(target, std::min(2 * n, 60000), 11u, sampleTri);
 
+    IndexedMesh spectralTarget;
+    std::vector<std::vector<std::pair<double,unsigned>>> spectralCandidates;
+    if(params.spectralWeight>0) {
+        MeshTopology::Build(target,spectralTarget);
+        auto a=GeometryTools::HeatSignature(tmpl),b=GeometryTools::HeatSignature(spectralTarget);
+        spectralCandidates.resize(n);
+        for(int i=0;i<n;++i){auto& candidates=spectralCandidates[i];
+            for(unsigned j=0;j<b.size();++j){double d=0;for(int k=0;k<8;++k)d+=std::pow(a[i][k]-b[j][k],2);candidates.emplace_back(d,j);}
+            std::sort(candidates.begin(),candidates.end());candidates.resize(std::min(size_t(16),candidates.size()));}
+    }
     auto rings = MeshTopology::OneRings(tmpl);
 
     // Laplacian L = D^-1 d0^T W d0 and the rest differential coordinates delta = L * start.
@@ -178,6 +189,11 @@ std::vector<glm::vec3> MeshFitter::Fit(const IndexedMesh& tmpl,
             ParallelFor(n, [&](int i) {
                 SurfaceBVH::Hit h = bvh.Closest(X[i]);
                 fwdPoint[i] = h.point;
+                if(!spectralCandidates.empty() && s<params.stages-1) {
+                    double best=1e100;for(auto candidate:spectralCandidates[i]){auto p=spectralTarget.verts[candidate.second];
+                        double cost=params.spectralWeight*candidate.first+glm::dot(p-X[i],p-X[i]);
+                        if(cost<best){best=cost;fwdPoint[i]=p;}}
+                }
                 float c = glm::dot(nrm[i], bvh.FaceNormal(h.tri));
                 fwdW[i] = (c >= cosMin) ? 1.0f : 0.0f;
             });

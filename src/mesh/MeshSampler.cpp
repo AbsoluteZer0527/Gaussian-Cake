@@ -1,4 +1,5 @@
 #include "MeshSampler.h"
+#include <stdexcept>
 #include <random>
 #include <numeric>
 #include <algorithm>
@@ -25,16 +26,20 @@ std::vector<glm::vec3> MeshSampler::Sample(const std::vector<Triangle>& triangle
 
 std::vector<glm::vec3> MeshSampler::Sample(const std::vector<Triangle>& triangles, int N, unsigned int seed,
                                            std::vector<int>& outTriIndices,
-                                           std::vector<glm::vec3>* outBary){
+                                           std::vector<glm::vec3>* outBary, const std::vector<float>* density){
     std::vector<glm::vec3> result;
     outTriIndices.clear();
     if (outBary) outBary->clear();
     if (triangles.empty() || N <= 0) return result;
 
+    if(density) {
+        if(density->size()!=triangles.size()) throw std::invalid_argument("Invalid sampling density count");
+        for(float w:*density)if(!std::isfinite(w)||w<=0)throw std::invalid_argument("Sampling density must be finite and positive");
+    }
     //get all the triangle areas.
     std::vector<float> areas(triangles.size());
     for (int i = 0; i < (int)triangles.size(); i++){
-        areas[i] = TriangleArea(triangles[i]);
+        areas[i] = TriangleArea(triangles[i]) * (density ? density->at(i) : 1.f);
     }
         
     //get cumultive sum then normamlize

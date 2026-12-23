@@ -9,7 +9,7 @@ struct ProjectSegment {
     MorphPaint paint;
 };
 struct MorphProject {
-    enum class Mode { Topology, Splats };
+    enum class Mode { Topology, Splats, Hybrid };
     Mode mode = Mode::Topology;
     std::vector<ProjectAsset> assets;
     std::vector<std::string> keys; // asset IDs, independent of directory ordering

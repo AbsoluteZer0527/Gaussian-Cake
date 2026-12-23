@@ -39,7 +39,7 @@ struct TrackResult {
     int   retimeKey = -1;    float retimeTime = 0.0f; // a key was dragged to this time (s)
     bool  addKey = false;                             // the + button
     int   deleteKey = -1;                             // context menu
-    int   shapeKey = -1, shapeMesh = -1;              // context menu: key -> mesh index
+    int   shapeKey = -1, shapeMesh = -1;              // context menu: key -> mesh index (-1 to browse)
     int   styleSeg = -1, styleIndex = -1;             // context menu: clip -> preset
 };
 
@@ -49,7 +49,8 @@ struct TrackResult {
 // right-click for a menu. meshNames[i] names mesh index i + 1 (0 = blob).
 // canScrub: something is baked (else clicks on the ruler only explain that).
 void TimelineTrack(const char* id, const MorphTimeline& tl, float progress, bool editKeys, bool canScrub,
-                   const std::vector<std::string>& meshNames, TrackResult& out);
+                   const std::vector<std::string>& meshNames, const std::vector<std::string>& meshPaths,
+                   TrackResult& out);
 
 // A tile showing a style's timing as a little curve, its name below.
 bool StyleTile(const char* id, const MorphStyle& style, bool selected, float size);

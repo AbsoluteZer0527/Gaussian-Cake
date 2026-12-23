@@ -1,9 +1,8 @@
 #include "MorphBake.h"
-#include "OBJLoader.h"
-#include "GltfLoader.h"
-#include "PlyMeshLoader.h"
+#include "ModelFile.h"
 #include "MeshSampler.h"
 #include "SphereMap.h"
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -11,21 +10,57 @@
 #include <cstdio>
 
 static double MsSince(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-t).count(); }
-static bool LoadNormalized(const std::string& path, MeshData& mesh) {
-    auto ext = std::filesystem::path(path).extension();
-    bool ok = (ext == ".glb" || ext == ".gltf") ? GltfLoader::Load(path, mesh)
-            : (ext == ".ply")                   ? PlyMeshLoader::Load(path, mesh)
-                                                : OBJLoader::Load(path, mesh);
-    if (!ok) return false;
-    OBJLoader::Normalize(mesh.tris);
+static const int kMaxTemplateFaces = 40000;
+
+static float MinY(const std::vector<glm::vec3>& positions) {
+    return std::min_element(positions.begin(), positions.end(),
+        [](const glm::vec3& a, const glm::vec3& b) { return a.y < b.y; })->y;
+}
+
+float PlaceOnFloor(std::vector<glm::vec3>& positions, float floorY) {
+    if (positions.empty()) return 0;
+    float shift = floorY - MinY(positions);
+    if (shift != 0) for (auto& p : positions) p.y += shift;
+    return shift;
+}
+
+// Match and look up appearance in the original normalized space first. Align
+// both poses before per-vertex timing, then remove any drift during playback.
+static bool GroundSharedStep(const TrueMorphSettings& st, TrueMorphResult& res) {
+    const auto& ref = st.groundReference;
+    if (ref.empty() || ref == st.pathA) res.floorY = MinY(res.a.verts);
+    else if (ref == st.pathB) res.floorY = MinY(res.b.verts);
+    else {
+        MeshData first;
+        if (!ModelFile::LoadNormalized(ref, first) || first.tris.empty()) {
+            res.status = "Cannot load the first key for ground alignment: " + ref;
+            return false;
+        }
+        IndexedMesh mesh;
+        MeshTopology::Build(first.tris, mesh);
+        res.floorY = MinY(mesh.verts);
+    }
+    // The desktop swaps in the original meshes (including textured triangles)
+    // at rest. Their bounds can differ slightly from the fitted template.
+    auto placeOriginal = [&](IndexedMesh& mesh, MeshData& data) {
+        float shift = PlaceOnFloor(mesh.verts, *res.floorY);
+        for (auto& t : data.tris) {
+            t.v0.y += shift;
+            t.v1.y += shift;
+            t.v2.y += shift;
+        }
+    };
+    placeOriginal(res.a, res.dataA);
+    placeOriginal(res.b, res.dataB);
+    res.groundShift.x = PlaceOnFloor(res.sharedStart, *res.floorY);
+    res.groundShift.y = PlaceOnFloor(res.sharedEnd, *res.floorY);
     return true;
 }
-static const int kMaxTemplateFaces = 40000;
 
 // Load, normalize, weld, close small holes, orient outward.
 // m: the cleaned, welded mesh the morph uses; data: the file as loaded, with its colours.
 static bool LoadMorphMesh(const std::string& path, IndexedMesh& m, TopologyInfo& info, MeshData& data) {
-    if (!LoadNormalized(path, data)) return false;
+    if (!ModelFile::LoadNormalized(path, data)) return false;
     MeshTopology::Build(data.tris, m);
     int filled = MeshTopology::FillSmallHoles(m, 40);
     // the signed volume in OrientOutward only means something once the winding agrees
@@ -65,6 +100,7 @@ static std::string TopologyMismatch(const TopologyInfo& a, const std::string& na
 
 TrueMorphResult RunTrueMorphBake(const TrueMorphSettings& st, const BakeProgress& progress) {
     TrueMorphResult res;
+    if(!std::isfinite(st.spectralWeight)||st.spectralWeight<0||st.spectralWeight>10){res.status="Invalid spectral matching strength";return res;}
     auto t0 = std::chrono::steady_clock::now();
 
     auto report = [&](int stage, int done, int total) { if (progress) progress(stage, done, total); };
@@ -89,11 +125,8 @@ TrueMorphResult RunTrueMorphBake(const TrueMorphSettings& st, const BakeProgress
     }
     if (dataA.HasAppearance()) res.dataA = std::move(dataA);
     if (dataB.HasAppearance()) res.dataB = std::move(dataB);
-    std::string nameA = std::filesystem::path(st.pathA).filename().string();
-    std::string nameB = std::filesystem::path(st.pathB).filename().string();
-
-    std::vector<Triangle> trisA = MeshTopology::ToTriangles(res.a);
-    std::vector<Triangle> trisB = MeshTopology::ToTriangles(res.b);
+    std::string nameA = std::filesystem::u8path(st.pathA).filename().u8string();
+    std::string nameB = std::filesystem::u8path(st.pathB).filename().u8string();
 
     std::string mismatch = TopologyMismatch(infoA, nameA, infoB, nameB);
     if (st.sharedOnly && !mismatch.empty()) {
@@ -103,28 +136,35 @@ TrueMorphResult RunTrueMorphBake(const TrueMorphSettings& st, const BakeProgress
     res.shared = (st.method == MorphMethod::SharedTopology) ||
                  (st.method == MorphMethod::Auto && mismatch.empty());
 
-    SetBakeStage(1, 1);   // aligning shapes
-    std::vector<glm::vec3> samplesA = MeshSampler::Sample(trisA, st.sampleCount, st.seed);
-    std::vector<glm::vec3> samplesB = MeshSampler::Sample(trisB, st.sampleCount, st.seed);
-    res.gA.FitFromPoints(samplesA);
-    res.gB.FitFromPoints(samplesB);
-    res.map = OptimalTransport::Compute(res.gA, res.gB);
+    // Welding numbers positions on first encounter. Check every triangle
+    // corner, so UV splits may differ but equal vertex counts alone never match.
+    res.matchedByOrder = res.shared && st.matchOrder && mismatch.empty() &&
+        st.pins.empty() && st.spectralWeight == 0 &&
+        res.a.verts.size() == res.b.verts.size() && res.a.indices == res.b.indices;
 
-    // Part-by-part alignment: a Gaussian mixture on each shape, a Sinkhorn
-    // plan between the parts, one map per matched pair (K = 1: just res.map).
-    // Used by the SDF morph.
-    MixtureOTMap mixAB;
-    const bool useMixture = st.mixtureK > 1 && !res.shared;
-    if (useMixture) {
-        GaussianMixture mA, mB;
-        mA.Fit(samplesA, st.mixtureK);
-        mB.Fit(samplesB, st.mixtureK);
-        mixAB = OptimalTransport::ComputeMixture(mA, mB, st.sinkhornEps, st.posteriorTemp);
+    std::vector<Triangle> trisA, trisB;
+    std::vector<glm::vec3> samplesA, samplesB;
+    if (!res.matchedByOrder) {
+        SetBakeStage(1, 1);   // aligning shapes
+        trisA = MeshTopology::ToTriangles(res.a);
+        trisB = MeshTopology::ToTriangles(res.b);
+        samplesA = MeshSampler::Sample(trisA, st.sampleCount, st.seed);
+        samplesB = MeshSampler::Sample(trisB, st.sampleCount, st.seed);
+        res.gA.FitFromPoints(samplesA);
+        res.gB.FitFromPoints(samplesB);
+        res.map = OptimalTransport::Compute(res.gA, res.gB);
     }
 
     char buf[512];
     SetBakeStage(res.shared ? 2 : 3, 1);   // matching surfaces / building the distance field
-    if (res.shared) {
+    if (res.matchedByOrder) {
+        res.sharedIndices = res.a.indices;
+        res.sharedStart = res.a.verts;
+        res.sharedEnd = res.b.verts;
+        res.fitError = 0;
+        res.inverted = 0;
+        snprintf(buf, sizeof(buf), "Direct vertex match: all %d welded triangles match in order.", res.a.FaceCount());
+    } else if (res.shared) {
         // The template is the mesh with more faces, unless it is too big to fit
         // quickly; then the smaller one is subdivided up to a similar size.
         bool templateIsA = res.a.FaceCount() >= res.b.FaceCount();
@@ -150,9 +190,11 @@ TrueMorphResult RunTrueMorphBake(const TrueMorphSettings& st, const BakeProgress
         for (size_t i = 0; i < aligned.size(); ++i)
             aligned[i] = OptimalTransport::Apply(toTarget, tmpl.verts[i]);
 
+        if(st.spectralWeight>0 && (tmpl.verts.size()>2048 || other.verts.size()>2048)){res.status="Spectral matching requires at most 2048 vertices per mesh; simplify first";return res;}
         FitParams params;
         params.stiffnessScale = st.fitStiffness;
         params.cotanLaplacian = st.fitCotan;
+        params.spectralWeight = st.spectralWeight;
         // Pins: the template vertex nearest the pin's end on the template's
         // shape must land on its other end (on the fitted shape)
         if (!st.pins.empty()) {
@@ -171,7 +213,7 @@ TrueMorphResult RunTrueMorphBake(const TrueMorphSettings& st, const BakeProgress
         // them through the sphere (SphereMap) instead of pulling the template
         // onto the target, which folds where the shapes differ a lot.
         std::string matchNote;
-        if (st.sphereMatch) {
+        if (st.spectralWeight==0 && st.sphereMatch) {
             const std::vector<Triangle>& targetTris = templateIsA ? trisB : trisA;
             auto t1 = std::chrono::steady_clock::now();
             std::vector<glm::vec3> sT, sO;
@@ -245,25 +287,13 @@ TrueMorphResult RunTrueMorphBake(const TrueMorphSettings& st, const BakeProgress
         res.sharedIndices = tmpl.indices;
         res.sharedStart   = templateIsA ? tmpl.verts : fitted;
         res.sharedEnd     = templateIsA ? fitted : tmpl.verts;
-        if (colored) {
-            res.sharedColorStart = colorA.At(res.sharedStart);
-            res.sharedColorEnd   = colorB.At(res.sharedEnd);
-            bool textured = false;
-            for (const MeshData* data : { &res.dataA, &res.dataB }) {
-                for (const Material& m : data->materials) {
-                    if (m.texture) textured = true;
-                }
-            }
-            if (textured)
-                res.sharedCorners = PullBackCorners(res.sharedStart, res.sharedEnd, res.sharedIndices, colorA, colorB);
-        }
 
         char pinText[96] = "";
         if (!params.pins.empty())
             snprintf(pinText, sizeof(pinText), " %d pins (off by %.3f before the lock).",
                      (int)params.pins.size(), stats.pinError);
         snprintf(buf, sizeof(buf),
-                 "Shared topology: %s (%d tris%s) fitted onto %s in %.0f ms. "
+                 "Shared topology (OT fit): %s (%d tris%s) fitted onto %s in %.0f ms. "
                  "Mean error %.4f, %d folded tris.%s%s%s",   // folded = facing against the target
                  (templateIsA ? nameA : nameB).c_str(), tmpl.FaceCount(),
                  subdivided ? ", subdivided" : "", (templateIsA ? nameB : nameA).c_str(),
@@ -273,6 +303,15 @@ TrueMorphResult RunTrueMorphBake(const TrueMorphSettings& st, const BakeProgress
     } else {
         res.piecewise = st.method == MorphMethod::Piecewise ||
                         (st.method == MorphMethod::Auto && !mismatch.empty());
+        // Part-by-part alignment is only used by the distance field.
+        MixtureOTMap mixAB;
+        const bool useMixture = st.mixtureK > 1;
+        if (useMixture) {
+            GaussianMixture mA, mB;
+            mA.Fit(samplesA, st.mixtureK);
+            mB.Fit(samplesB, st.mixtureK);
+            mixAB = OptimalTransport::ComputeMixture(mA, mB, st.sinkhornEps, st.posteriorTemp);
+        }
         res.sdf.Build(trisA, trisB, res.map, st.sdfResolution,
                       colored ? &colorA : nullptr, colored ? &colorB : nullptr,
                       useMixture ? &mixAB : nullptr);
@@ -336,6 +375,30 @@ TrueMorphResult RunTrueMorphBake(const TrueMorphSettings& st, const BakeProgress
         }
     }
     res.status = buf;
+    if (res.shared) {
+        if (st.matchOrder && !res.matchedByOrder && mismatch.empty()) {
+            if (!st.pins.empty()) res.status += " Pins require fitting.";
+            else if (st.spectralWeight > 0) res.status += " Spectral matching requires fitting.";
+            else res.status += " Welded triangle order differs.";
+        }
+        if (colored) {
+            res.sharedColorStart = res.matchedByOrder ? res.colorsA : colorA.At(res.sharedStart);
+            res.sharedColorEnd   = res.matchedByOrder ? res.colorsB : colorB.At(res.sharedEnd);
+            bool textured = false;
+            for (const MeshData* data : { &res.dataA, &res.dataB })
+                for (const Material& m : data->materials)
+                    if (m.texture) textured = true;
+            if (textured)
+                res.sharedCorners = PullBackCorners(res.sharedStart, res.sharedEnd, res.sharedIndices,
+                                                    colorA, colorB, res.matchedByOrder);
+        }
+        if (st.groundBase) {
+            if (!GroundSharedStep(st, res)) return res;
+            res.status += " Base planted.";
+        }
+    } else if (st.groundBase) {
+        res.status += " Grounding only applies to shared topology.";
+    }
     if (!res.shared && !st.pins.empty())
         res.status += " Pins ignored: they only steer a shared-topology fit.";
     SetBakeStage(6, 1);   // done

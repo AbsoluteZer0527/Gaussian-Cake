@@ -22,6 +22,7 @@ enum class RenderMode {
     TriangleMorph = 0,  // one surface morphing A -> B (shared topology or SDF)
     Particles     = 1,  // point cloud carried by Gaussian / greedy discrete OT
     Splats        = 2,  // surface-aligned 3D Gaussian splats + mixture OT
+    Hybrid        = 3,  // mesh attachments, free flight, mesh attachments
 };
 
 // How Particles mode carries the point cloud from A to B.
@@ -51,6 +52,7 @@ public:
     static float       fitStiffness;     // multiplier on the template-fit stiffness schedule
     static bool        fitCotan;         // cotan vs uniform Laplacian in the template fit
     static bool        sphereMatch;      // shared topology: fold-free matching through the sphere
+    static bool        groundBase, matchOrder;
     static bool        rigidInBetweens;  // shared topology: as-rigid-as-possible in-betweens (CPU)
     static int         morphMixtureK;    // parts the OT alignment matches (1 = one affine map)
     static bool        trueMorphActive;
@@ -103,7 +105,7 @@ public:
 
     // Mesh selection: index 0 = blob, indices 1..N = entries in meshPaths
     static std::vector<std::string> meshNames;  // display names (filenames)
-    static std::vector<std::string> meshPaths;  // full relative paths
+    static std::vector<std::string> meshPaths;  // UTF-8 paths, relative for bundled models
     static int meshIndexA;
     static int meshIndexB;
     static int sampleCount;       // points sampled from mesh surface
@@ -146,8 +148,8 @@ public:
     static bool SaveMorphProject(const std::string& path, std::string& error);
     static bool LoadMorphProject(const std::string& path, std::string& error);
 
-    // Morph Director: the shape timeline (Topology: key 0 -> key 1 -> ...;
-    // Splats: segment 0 only) with each segment's style and pins, and the
+    // Morph Director: the shape timeline for Topology, Splats and Hybrid
+    // with each segment's style, attachments and pins, and the
     // per-point state (origin, paint, springs) of what is playing.
     static MorphTimeline timeline;
     static MorphDirector director;

@@ -1,0 +1,166 @@
+{
+  "assets": [
+    {
+      "id": "a",
+      "path": "../meshes/bunny.obj"
+    },
+    {
+      "id": "b",
+      "path": "../meshes/Duck.glb"
+    }
+  ],
+  "bake": {
+    "cotan": true,
+    "fallback_color": [
+      0.8485281467437744,
+      0.8485281467437744,
+      0.8602325320243835
+    ],
+    "fit_stiffness": 1,
+    "method": 0,
+    "mixture_k": 8,
+    "posterior_temperature": 1,
+    "samples": 5000,
+    "sdf_resolution": 64,
+    "seed": 42,
+    "sinkhorn_epsilon": 0.05000000074505806,
+    "spectral_weight": 0,
+    "sphere_match": true
+  },
+  "export": {
+    "fps": 30,
+    "normal_tolerance": 0.009999999776482582,
+    "position_tolerance": 0.0010000000474974513,
+    "rigid": true,
+    "scale": 1,
+    "settle_seconds": 5
+  },
+  "format": "GaussianCakeProject",
+  "keys": [
+    "a",
+    "b",
+    "a"
+  ],
+  "loop": true,
+  "mode": "hybrid",
+  "normalization": "independent-aabb",
+  "origin": {
+    "enabled": false,
+    "position": [
+      0,
+      0,
+      0
+    ]
+  },
+  "segments": [
+    {
+      "base_preset": 0,
+      "duration": 4,
+      "easing_linked": true,
+      "flow_pins": [],
+      "hybrid": {
+        "detach": 0.25,
+        "flight": "direct",
+        "fog_strength": 0.6000000238418579,
+        "reattach": 0.75,
+        "scatter": 0.3499999940395355,
+        "surface_motion": 0.6000000238418579
+      },
+      "paint": [],
+      "pins": [],
+      "preset": 0,
+      "style": {
+        "cohesion": 0.6000000238418579,
+        "early": [
+          0.44999998807907104,
+          0,
+          0.550000011920929,
+          1
+        ],
+        "flow": 0,
+        "flow_direction": [
+          1,
+          0,
+          0
+        ],
+        "jiggle": 0,
+        "late": [
+          0.44999998807907104,
+          0,
+          0.550000011920929,
+          1
+        ],
+        "mid_grow": 0.30000001192092896,
+        "name": "Classic",
+        "origin": 0,
+        "sag": 0,
+        "surface_aware": false,
+        "volume": 0,
+        "wave": 0
+      }
+    },
+    {
+      "base_preset": 0,
+      "duration": 4,
+      "easing_linked": true,
+      "flow_pins": [],
+      "hybrid": {
+        "detach": 0.25,
+        "flight": "fog",
+        "fog_strength": 0.6000000238418579,
+        "reattach": 0.75,
+        "scatter": 0.3499999940395355,
+        "surface_motion": 0.6000000238418579
+      },
+      "paint": [],
+      "pins": [],
+      "preset": 0,
+      "style": {
+        "cohesion": 0.6000000238418579,
+        "early": [
+          0.44999998807907104,
+          0,
+          0.550000011920929,
+          1
+        ],
+        "flow": 0,
+        "flow_direction": [
+          1,
+          0,
+          0
+        ],
+        "jiggle": 0,
+        "late": [
+          0.44999998807907104,
+          0,
+          0.550000011920929,
+          1
+        ],
+        "mid_grow": 0.30000001192092896,
+        "name": "Classic",
+        "origin": 0,
+        "sag": 0,
+        "surface_aware": false,
+        "volume": 0,
+        "wave": 0
+      }
+    }
+  ],
+  "selected": 0,
+  "splats": {
+    "area_preserve": true,
+    "color_match": 0,
+    "count": 12559,
+    "crop_radius": 1.5,
+    "curvature_sampling": 0,
+    "export_dc_only": false,
+    "mixture_k": 21,
+    "posterior_temperature": 1,
+    "samples": 5519,
+    "sh_degree": 3,
+    "sinkhorn_epsilon": 0.05000000074505806,
+    "size": 1,
+    "up": 1
+  },
+  "version": 2
+}

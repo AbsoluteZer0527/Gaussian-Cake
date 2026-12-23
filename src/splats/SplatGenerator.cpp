@@ -1,5 +1,7 @@
 #include "SplatGenerator.h"
 #include "MeshSampler.h"
+#include "GeometryTools.h"
+#include "SurfaceQuery.h"
 #include <cmath>
 
 // same gray as the triangle-morph meshes
@@ -54,27 +56,43 @@ std::vector<Splat> SplatGenerator::FromTriangles(const std::vector<Triangle>& tr
     return FromMesh(mesh, N, sizeMul, seed);
 }
 
-std::vector<Splat> SplatGenerator::FromMesh(const MeshData& mesh, int N, float sizeMul, unsigned int seed) {
+std::vector<Splat> SplatGenerator::FromMesh(const MeshData& mesh, int N, float sizeMul, unsigned int seed,
+                                            float curvature, std::vector<SurfaceSample>* bindings) {
+    if (bindings) bindings->clear();
     std::vector<Splat> result;
     const std::vector<Triangle>& tris = mesh.tris;
     if (tris.empty() || N <= 0) return result;
 
     std::vector<int> triIdx;
     std::vector<glm::vec3> bary;
-    auto pts = MeshSampler::Sample(tris, N, seed, triIdx, &bary);
+    std::vector<float> density(tris.size(),1.f);
+    float area=MeshSampler::TotalArea(tris),weightedArea=area;
+    if(!std::isfinite(curvature)||curvature<0||curvature>10) throw std::invalid_argument("Invalid curvature sampling strength");
+    if(curvature>0){
+        IndexedMesh surface;MeshTopology::Build(tris,surface);auto c=GeometryTools::Curvature(surface);
+        PointGrid grid;grid.Build(surface.verts,std::max(std::sqrt(area/std::max(size_t(1),surface.verts.size())),1e-5f));
+        weightedArea=0;
+        for(size_t f=0;f<tris.size();++f){float value=0;for(auto p:{tris[f].v0,tris[f].v1,tris[f].v2}){int i=grid.Nearest(p);if(i>=0)value+=c[i]/3;}
+            density[f]=1+curvature*std::min(value,4.f);
+            weightedArea+=.5f*glm::length(glm::cross(tris[f].v1-tris[f].v0,tris[f].v2-tris[f].v0))*density[f];}
+    }
+    auto pts = MeshSampler::Sample(tris, N, seed, triIdx, &bary, &density);
 
     float sigma = sizeMul * BaseSigma(tris, N);
     const bool coloured = mesh.HasAppearance();
 
     result.resize(pts.size());
+    if (bindings) bindings->reserve(pts.size());
     for (size_t i = 0; i < pts.size(); ++i) {
         const Triangle& t = tris[triIdx[i]];
         Splat& s = result[i];
         s.mean    = pts[i];
         s.rot     = TriangleFrame(t);
-        s.scale   = glm::vec3(sigma, sigma, 0.05f * sigma);  // flat disk
-        s.color   = coloured ? ShadeNormal(TriangleNormal(t), mesh.Albedo(triIdx[i], bary[i]))
-                             : ShadeNormal(TriangleNormal(t));
+        float localSigma=sigma*std::sqrt(weightedArea/std::max(area*density[triIdx[i]],1e-20f));
+        s.scale   = glm::vec3(localSigma, localSigma, 0.05f * localSigma);  // flat disk
+        const glm::vec3 albedo = coloured ? mesh.Albedo(triIdx[i], bary[i]) : glm::sqrt(baseColor);
+        s.color   = coloured ? ShadeNormal(TriangleNormal(t), albedo) : ShadeNormal(TriangleNormal(t));
+        if (bindings) bindings->push_back({triIdx[i], bary[i], albedo});
         s.opacity = 0.9f;
     }
     return result;

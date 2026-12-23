@@ -11,6 +11,9 @@
 #include "imgui_impl_opengl3.h"
 
 #ifdef _WIN32
+#include <filesystem>
+#include <shlobj.h>
+
 // On laptops with two GPUs, ask the NVIDIA / AMD driver to run this program on
 // the discrete GPU instead of the integrated one (the same exports games use).
 extern "C" {
@@ -64,7 +67,9 @@ void print_versions() {
 }
 
 // ---- Scripted runs (for testing without clicking) ----
-//   menv --shot out/prefix --mode topology|particles|splats --a teapot.obj --b bunny.obj
+//   menv --shot out/prefix --mode topology|particles|splats|hybrid --a teapot.obj --b bunny.obj
+//        Hybrid: [--detach 0.25] [--reattach 0.75] [--surface-motion 0.75]
+//        [--flight direct|fog|scatter] [--fog-strength 0.6] [--scatter 0.12]
 //        [--method auto|shared|sdf|piecewise] [--transport greedy|gaussian|mixture]
 //        [--k 8] [--times 0,0.5,1] [--size 1280x800] [--nogui 1]
 //        [--sh 0..3] [--azimuth deg] [--distance d] [--up asis|flipy] [--gpu 0] [--temp x]
@@ -73,6 +78,7 @@ void print_versions() {
 //        [--sag x] [--tool start|brush|pin] (show the tool overlay) [--select k] (inspect step k)
 //        [--rigid 0|1] (shared topology: rigid in-betweens, default on)
 //        [--sphere 0|1] (shared topology: fold-free matching through the sphere, default on)
+//        [--ground-base 0|1] [--match-order 0|1] (shared topology: planted base off, automatic matching on)
 //        [--bench a.obj:b.obj,c.obj:d.obj] (bake each pair in Topology mode, print quality numbers)
 //        [--bakeshot 5,30] (screenshots that many seconds into the bake: the progress bar)
 //        [--uitest 1] (drive the Animation window with a synthetic mouse, check each control)
@@ -84,6 +90,7 @@ struct ScriptArgs {
     std::string shot, mode, a, b, method, transport;
     std::vector<std::string> keys;          // Morph Director timeline (overrides a / b)
     std::string style, tool;
+    HybridSettings hybrid;
     std::vector<glm::vec3> origin;          // 0 or 1 entries
     std::vector<MorphPin> pins;
     float jiggle = -1.0f, wave = -1.0f, sag = -1.0f;
@@ -100,6 +107,7 @@ struct ScriptArgs {
 };
 
 static bool ParseArgs(int argc, char** argv, ScriptArgs& args) {
+    bool hasFlight = false, hasFog = false, hasScatter = false;
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string key = argv[i], val = argv[i + 1];
         if      (key == "--shot")      args.shot = val;
@@ -122,6 +130,12 @@ static bool ParseArgs(int argc, char** argv, ScriptArgs& args) {
                                                                              : PlyLoadOptions::Up::FlipY;
         else if (key == "--size")      sscanf(val.c_str(), "%dx%d", &args.width, &args.height);
         else if (key == "--style")     args.style = val;
+        else if (key == "--detach")    args.hybrid.detach = std::stof(val);
+        else if (key == "--reattach")  args.hybrid.reattach = std::stof(val);
+        else if (key == "--surface-motion") args.hybrid.surfaceMotion = std::stof(val);
+        else if (key == "--flight")    { args.hybrid.flight = ParseHybridFlight(val); hasFlight = true; }
+        else if (key == "--fog-strength") { args.hybrid.fogStrength = std::stof(val); hasFog = true; }
+        else if (key == "--scatter")   { args.hybrid.scatter = std::stof(val); hasScatter = true; }
         else if (key == "--tool")      args.tool = val;
         else if (key == "--jiggle")    args.jiggle = std::stof(val);
         else if (key == "--wave")      args.wave = std::stof(val);
@@ -129,6 +143,8 @@ static bool ParseArgs(int argc, char** argv, ScriptArgs& args) {
         else if (key == "--bounce")    args.jiggle = std::stof(val);
         else if (key == "--rigid")     Window::rigidInBetweens = (val != "0");
         else if (key == "--sphere")    Window::sphereMatch = (val != "0");
+        else if (key == "--ground-base") Window::groundBase = (val == "1");
+        else if (key == "--match-order") Window::matchOrder = (val == "1");
         else if (key == "--select")    args.select = std::stoi(val);
         else if (key == "--uitest")    args.uitest = (val != "0");
         else if (key == "--bakeshot") {
@@ -187,6 +203,12 @@ static bool ParseArgs(int argc, char** argv, ScriptArgs& args) {
             return false;
         }
     }
+    if ((hasFlight || hasFog || hasScatter) && args.mode != "hybrid") {
+        std::cerr << "Flight controls require --mode hybrid\n";
+        return false;
+    }
+    if (!hasFlight && hasFog) args.hybrid.flight = HybridFlight::Fog;
+    else if (!hasFlight && hasScatter) args.hybrid.flight = HybridFlight::Scatter;
     return true;
 }
 
@@ -350,6 +372,54 @@ static int RunUiTest(GLFWwindow* window) {
             Window::splatSizeMul==0.75f&&Window::colorMatch==0.6f&&!Window::splatAreaPreserve&&
             Window::plyOptions.up==PlyLoadOptions::Up::AsIs&&Window::plyOptions.cropRadius==2.0f&&!Window::autoQuality,error);
     }
+    {
+        bool found = UiDebug::Get("mode:hybrid", lo, hi);
+        if (found) click(center(lo, hi));
+        Frame(window);
+        report("select Hybrid", found && Window::renderMode == RenderMode::Hybrid, "");
+        tl.selected = 0;
+        Frame(window);
+        auto setTime = [&](const char* name, float fraction) {
+            if (!UiDebug::Get(name, lo, hi)) return false;
+            click(ImVec2(lo.x + fraction * (hi.x - lo.x), (lo.y + hi.y) * 0.5f));
+            return true;
+        };
+        bool edited = setTime("hybrid:Detach", 0.36f) && setTime("hybrid:Reattach", 0.64f);
+        bool fog = tl.segs.front().hybrid.flight == HybridFlight::Direct &&
+                   setTime("hybrid:Fog", 0.5f) && setTime("hybrid:strength", 0.5f);
+        const auto settings = tl.segs.front().hybrid;
+        report("Hybrid fog controls", fog && settings.flight == HybridFlight::Fog &&
+               std::abs(settings.fogStrength - 0.5f) < 0.04f && tl.segs.back().hybrid.flight == HybridFlight::Direct,
+               std::to_string(settings.fogStrength));
+        report("Hybrid timing sliders", edited && std::abs(settings.detach - 0.36f) < 0.04f &&
+               std::abs(settings.reattach - 0.64f) < 0.04f && tl.segs.back().hybrid.detach == 0.25f,
+               std::to_string(settings.detach) + " -> " + std::to_string(settings.reattach));
+        std::string error;
+        bool saved = Window::SaveMorphProject("ui_hybrid.gcproject", error);
+        tl.segs.front().hybrid = {};
+        bool loaded = saved && Window::LoadMorphProject("ui_hybrid.gcproject", error);
+        report("Hybrid project", loaded && Window::renderMode == RenderMode::Hybrid &&
+               tl.segs.front().hybrid.flight == settings.flight &&
+               tl.segs.front().hybrid.fogStrength == settings.fogStrength &&
+               tl.segs.front().hybrid.detach == settings.detach &&
+               tl.segs.front().hybrid.reattach == settings.reattach, error);
+        if (loaded) {
+            Window::ComputeOTAndSpawnParticles();
+            while (Window::splatBaking) Frame(window);
+            Frame(window);
+            bool scrubbed = setTime("hybrid:phases", 0.5f);
+            auto place = tl.Locate(Window::animator->GetProgress());
+            report("Hybrid phase scrub", scrubbed && Window::splatMorphActive && place.seg == 0 &&
+                   std::abs(place.local - 0.5f) < 0.02f, std::to_string(place.local));
+            bool switched = setTime("hybrid:Scatter", 0.5f) && tl.segs.front().hybrid.flight == HybridFlight::Scatter &&
+                            setTime("hybrid:Direct", 0.5f) && tl.segs.front().hybrid.flight == HybridFlight::Direct;
+            report("Hybrid live flight changes", switched && Window::splatMorphActive && !Window::splatBaking, "");
+            bool live = setTime("hybrid:Detach", 0.95f);
+            const auto& timing = tl.segs.front().hybrid;
+            report("Hybrid live edit clamps before landing", live && Window::splatMorphActive &&
+                   !Window::splatBaking && timing.Valid() && timing.reattach - timing.detach < 0.01f, "");
+        }
+    }
     std::cout << "[UiTest] " << (failed ? std::to_string(failed) + " failed" : "all passed") << "\n";
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
@@ -382,6 +452,13 @@ static int RunScript(GLFWwindow* window, const ScriptArgs& args) {
     if (args.mode == "topology")       Window::renderMode = RenderMode::TriangleMorph;
     else if (args.mode == "particles") Window::renderMode = RenderMode::Particles;
     else if (args.mode == "splats")    Window::renderMode = RenderMode::Splats;
+    else if (args.mode == "hybrid") {
+        if (!args.hybrid.Valid()) {
+            std::cerr << "[Script] Hybrid needs 0 <= detach < reattach <= 1, surface motion, fog strength and scatter in [0,1]\n";
+            return EXIT_FAILURE;
+        }
+        Window::renderMode = RenderMode::Hybrid;
+    }
     if (args.method == "auto")      Window::morphMethod = MorphMethod::Auto;
     if (args.method == "shared")    Window::morphMethod = MorphMethod::SharedTopology;
     if (args.method == "sdf")       Window::morphMethod = MorphMethod::SDF;
@@ -411,6 +488,7 @@ static int RunScript(GLFWwindow* window, const ScriptArgs& args) {
     }
     tl.SyncSegments();
     for (size_t k = 0; k < tl.segs.size(); ++k) {
+        tl.segs[k].hybrid = args.hybrid;
         if (!args.style.empty()) {
             int st = FindStyle(args.style);
             if (st < 0) { std::cerr << "[Script] no style named " << args.style << "\n"; return EXIT_FAILURE; }
@@ -488,7 +566,12 @@ static int RunScript(GLFWwindow* window, const ScriptArgs& args) {
 
 int main(int argc, char** argv) {
     ScriptArgs script;
-    if (!ParseArgs(argc, argv, script)) exit(EXIT_FAILURE);
+    try {
+        if (!ParseArgs(argc, argv, script)) return EXIT_FAILURE;
+    } catch (const std::exception& e) {
+        std::cerr << "[Script] " << e.what() << '\n';
+        return EXIT_FAILURE;
+    }
 
     // Create the GLFW window.
     GLFWwindow* window = Window::createWindow(script.width, script.height);
@@ -514,9 +597,20 @@ int main(int argc, char** argv) {
     style.ScaleAllSizes(main_scale);        // Bake a fixed style scale. (until we have a solution for dynamic style scaling, changing this requires resetting Style + calling this again)
     style.FontScaleDpi = main_scale;        // Set initial font scale. (using io.ConfigDpiScaleFonts=true makes this unnecessary. We leave both here for documentation purpose)
 
-    /*float fontScale = 3.0f;
+#ifdef _WIN32
+    // Keep the default UI metrics and fill missing glyphs in model names and paths.
     io.Fonts->AddFontDefault();
-    io.FontGlobalScale = fontScale;*/
+    wchar_t fontDir[MAX_PATH];
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_FONTS, nullptr, SHGFP_TYPE_CURRENT, fontDir))) {
+        ImFontConfig fallback;
+        fallback.MergeMode = true;
+        fallback.Flags = ImFontFlags_NoLoadError;
+        for (const auto* name : {L"msyh.ttc", L"YuGothM.ttc", L"malgun.ttf", L"segoeui.ttf"}) {
+            const auto path = (std::filesystem::path(fontDir) / name).u8string();
+            if (io.Fonts->AddFontFromFileTTF(path.c_str(), 13.0f, &fallback)) break;
+        }
+    }
+#endif
 
     // Setup Platform/Renderer backends
     ImGui_ImplGlfw_InitForOpenGL(window, true);

@@ -34,7 +34,8 @@ static int ResolveIndex(const std::string& s, size_t count) {
 
 //simple .obj file loader code
 bool OBJLoader::Load(const std::string& filepath, MeshData& out) {
-    std::ifstream file(filepath);
+    const auto source = std::filesystem::u8path(filepath);
+    std::ifstream file(source);
     if (!file.is_open()) {
         std::cerr << "[OBJLoader] Could not open: " << filepath << "\n";
         return false;
@@ -45,7 +46,7 @@ bool OBJLoader::Load(const std::string& filepath, MeshData& out) {
     std::unordered_map<std::string, int> materialIndex;
     int currentMaterial = -1;
     out = MeshData();
-    const std::filesystem::path dir = std::filesystem::path(filepath).parent_path();
+    const auto dir = source.parent_path();
 
     // one face corner: the position, and its uv if it has one
     struct Corner { int v, vt; };
@@ -80,7 +81,7 @@ bool OBJLoader::Load(const std::string& filepath, MeshData& out) {
             std::string name;
             std::getline(ss >> std::ws, name);   // the rest of the line: names can have spaces
             if (!name.empty() && name.back() == '\r') name.pop_back();
-            LoadMtl((dir / name).string(), out.materials, materialIndex);
+            LoadMtl((dir / std::filesystem::u8path(name)).u8string(), out.materials, materialIndex);
         }
         else if (token == "usemtl") {
             std::string name;
@@ -133,12 +134,13 @@ bool OBJLoader::Load(const std::string& filepath, MeshData& out) {
 // "Kd r g b" sets its colour, "map_Kd file" its texture (relative to the .mtl).
 bool OBJLoader::LoadMtl(const std::string& path, std::vector<Material>& materials,
                         std::unordered_map<std::string, int>& index) {
-    std::ifstream file(path);
+    const auto source = std::filesystem::u8path(path);
+    std::ifstream file(source);
     if (!file.is_open()) {
         std::cerr << "[OBJLoader] Could not open material file: " << path << "\n";
         return false;
     }
-    const std::filesystem::path dir = std::filesystem::path(path).parent_path();
+    const auto dir = source.parent_path();
 
     std::string line;
     while (std::getline(file, line)) {
@@ -165,7 +167,7 @@ bool OBJLoader::LoadMtl(const std::string& path, std::vector<Material>& material
             while (ss >> word) image = word;
             if (image.empty()) continue;
             auto tex = std::make_shared<Texture>();
-            if (tex->LoadFile((dir / image).string())) materials.back().texture = tex;
+            if (tex->LoadFile((dir / std::filesystem::u8path(image)).u8string())) materials.back().texture = tex;
         }
     }
     return true;

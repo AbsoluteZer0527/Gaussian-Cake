@@ -1,14 +1,20 @@
 #pragma once
 #include "MorphBake.h"
 #include "PlyLoader.h"
+#include <memory>
+
+struct HybridBake;
 
 struct SplatBakeSettings {
     std::string pathA, pathB;
     int splatCount = 5000, sampleCount = 5000, mixtureK = 8;
     float sizeMul = 1.0f, sinkhornEps = 0.05f, posteriorTemp = 1.0f;
     float colorMatch = 0.0f;
+    float curvatureSampling = 0.0f;
     PlyLoadOptions ply;
     bool heatWave = false;   // also compute the heat wave's delays (else EnsureSplatDelay does, if needed)
+    bool hybrid = false;
+    bool rigid = true;      // Hybrid mesh deformation
 };
 
 struct SplatBakeResult {
@@ -29,9 +35,11 @@ struct SplatBakeResult {
     double nearestBound  = 0.0;      // rms distance to the nearest b (no one-to-one)
     std::string pathA, pathB;        // what was baked, for RecordCleanedCount
     PlyLoadOptions ply;
+    std::shared_ptr<const HybridBake> hybrid; // both mesh attachments in matched splat order
 };
 
 // These entry points are CPU-only and safe to call on background workers.
+unsigned int SplatShapeSeed(const std::string& path);
 SplatBakeResult RunSplatBake(const SplatBakeSettings& settings, const BakeProgress& progress = {});
 std::vector<glm::vec3> SampleSplatSource(const std::string& path, const PlyLoadOptions& options, int count, unsigned seed);
 std::vector<Splat> LoadSplatPreview(const std::string& path, const PlyLoadOptions& options, int maxCount, size_t& cleaned);

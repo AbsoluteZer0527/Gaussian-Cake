@@ -4,7 +4,7 @@
 
 struct GLFWwindow;
 
-enum class FilePick { SaveProject, LoadProject, ExportGlb, ExportSplats, LoadForms };
+enum class FilePick { SaveProject, LoadProject, ExportGlb, ExportSplats, LoadForms, LoadModel };
 
 // Runs on the UI thread. Cancellation returns nullopt; failures throw.
 // Paths are absolute UTF-8. Save dialogs confirm replacement and supply the suffix.

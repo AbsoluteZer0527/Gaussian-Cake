@@ -1,6 +1,7 @@
 #include "FormLibraryIO.h"
 #include "SplatExporter.h"
 #include "GltfLoader.h"
+#include "ModelFile.h"
 #include "PlyMeshLoader.h"
 #include "PlyLoader.h"
 #include <nlohmann/json.hpp>
@@ -79,6 +80,18 @@ int main(){try{
     const auto binaryStart=20+U32(glb,12)+8;
     Write(unicode/bufferName,{glb.begin()+binaryStart,glb.end()});
     Write(unicode/imageName,Read(dir/"export/form_colors.png"));
+    // Files picked outside meshes/ can have mixed-case suffixes and relative materials.
+    const auto obj = unicode/fs::u8path(u8"test 模型.OBJ");
+    {std::ofstream out(obj);out<<u8"mtllib 材质.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl color\nf 1 2 3\n";}
+    {std::ofstream out(unicode/fs::u8path(u8"材质.mtl"));out<<u8"newmtl color\nmap_Kd 颜色.png\n";}
+    CHECK(ModelFile::IsSupported(obj.u8string()));
+    CHECK(!ModelFile::IsSupported(obj.u8string()+".txt"));
+    CHECK(ModelFile::LoadNormalized(obj.u8string(),mesh));
+    CHECK(mesh.tris.size()==1&&mesh.materials.size()==1&&mesh.materials[0].texture);
+    const auto mixedGlb=unicode/"model.GlB";
+    Write(mixedGlb,glb);
+    CHECK(ModelFile::LoadNormalized(mixedGlb.u8string(),mesh));
+    CHECK(mesh.tris.size()==1);
     auto external=json;external["buffers"][0]["uri"]=bufferName.u8string();
     external["images"]=Json::array({{{"uri",imageName.u8string()}}});
     external["textures"]=Json::array({{{"source",0}}});

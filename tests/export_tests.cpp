@@ -12,14 +12,89 @@ namespace fs=std::filesystem;
 static int failures=0;
 #define CHECK(c) do { if(!(c)){std::cerr<<"FAIL line "<<__LINE__<<": "<<#c<<'\n';++failures;} }while(0)
 template<class F> static bool Throws(F f){try{f();return false;}catch(const std::exception&){return true;}}
-static void Tetra(const fs::path& path,float stretch=1) {
+static void Tetra(const fs::path& path,float stretch=1,float height=1) {
     std::ofstream f(path);
-    f<<"v 1 1 "<<stretch<<"\nv -1 -1 "<<stretch<<"\nv -1 1 "<<-stretch<<"\nv 1 -1 "<<-stretch
+    f<<"v 1 "<<height<<" "<<stretch<<"\nv -1 "<<-height<<" "<<stretch
+     <<"\nv -1 "<<height<<" "<<-stretch<<"\nv 1 "<<-height<<" "<<-stretch
      <<"\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
 }
+
+static void TestPlantedBase(const fs::path& dir) {
+    Tetra(dir/"tall.obj",1,0.9f);
+    Tetra(dir/"short.obj",1,0.3f);
+    Tetra(dir/"medium.obj",1,0.6f);
+    MorphProject p;
+    p.assets={{"a",(dir/"tall.obj").u8string()},{"b",(dir/"short.obj").u8string()},
+              {"c",(dir/"medium.obj").u8string()}};
+    p.keys={"a","b","c"}; p.segments.resize(2);
+    CHECK(p.bake.matchOrder);
+    p.bake.groundBase=true; p.bake.sampleCount=128;
+    auto path=dir/"press.gcproject";
+    std::string error;
+    CHECK(SaveProject(path.u8string(),p,error));
+    MorphProject loaded;
+    CHECK(LoadProject(path.u8string(),loaded,error));
+    CHECK(loaded.bake.matchOrder && loaded.bake.groundBase);
+    auto settings=ProjectBakeSettings(loaded,0);
+    bool aligned=false;
+    auto recordAlignment=[&](int stage,int,int){if (stage==1) aligned=true;};
+    auto first=RunTrueMorphBake(settings,recordAlignment);
+    auto next=RunTrueMorphBake(ProjectBakeSettings(loaded,1));
+    CHECK(first.ok && first.matchedByOrder && first.floorY && !aligned);
+    CHECK(first.map.A.isIdentity() && first.map.muA.isZero() && first.map.muB.isZero());
+    CHECK(next.ok && next.matchedByOrder && next.floorY==first.floorY);
+    CHECK(first.sharedStart==first.a.verts && first.sharedEnd==first.b.verts);
+    CHECK(first.sharedEnd==next.sharedStart);
+    CHECK(std::abs(first.groundShift.y+0.6f)<1e-6f && next.groundShift.x==first.groundShift.y);
+    CHECK(std::abs(first.sharedEnd.at(0).y+0.3f)<1e-6f);
+    for (bool rigid : {false,true}) {
+        MorphSampleOptions o; o.rigid=rigid; o.positionTolerance=0; o.fps=20;
+        MorphSegmentSpec s; s.duration=0.5f; s.style.sag=0.15f;
+        s.style.origin=OriginMode::Top; s.style.wave=0.2f;
+        auto motion=SampleSharedMorph(first,s,{},o);
+        for (const auto& frame:motion.frames) {
+            float base=1;
+            for (auto v:frame.positions) base=std::min(base,v.y);
+            CHECK(std::abs(base+0.9f)<1e-6f);
+        }
+    }
+    // Missing settings inherit automatic matching. An explicit opt-out survives reload.
+    nlohmann::json legacy;
+    {std::ifstream f(path); f>>legacy;}
+    legacy["bake"].erase("ground_base"); legacy["bake"].erase("match_order");
+    {std::ofstream f(path); f<<legacy;}
+    CHECK(LoadProject(path.u8string(),loaded,error));
+    CHECK(!loaded.bake.groundBase && loaded.bake.matchOrder);
+    settings=ProjectBakeSettings(loaded,0);
+    auto centered=RunTrueMorphBake(settings);
+    CHECK(centered.matchedByOrder && !centered.floorY && std::abs(centered.sharedEnd.at(0).y-0.3f)<1e-6f);
+    loaded.bake.matchOrder=false;
+    CHECK(SaveProject(path.u8string(),loaded,error));
+    CHECK(LoadProject(path.u8string(),loaded,error) && !loaded.bake.matchOrder);
+    auto forced=RunTrueMorphBake(ProjectBakeSettings(loaded,0),recordAlignment);
+    CHECK(forced.ok && forced.shared && !forced.matchedByOrder && aligned);
+    auto spectral=settings;
+    spectral.spectralWeight=0.25f;
+    auto guided=RunTrueMorphBake(spectral);
+    CHECK(guided.ok && guided.shared && !guided.matchedByOrder);
+    settings.pins.push_back({{1,.9f,1},{1,.3f,1}});
+    auto pinned=RunTrueMorphBake(settings);
+    CHECK(pinned.ok && !pinned.matchedByOrder);
+    // The same vertex and face counts alone do not establish correspondence.
+    {std::ofstream f(dir/"reordered.obj");
+     f<<"v 1 1 1\nv -1 -1 1\nv -1 1 -1\nv 1 -1 -1\n"
+      <<"f 1 3 2\nf 1 4 3\nf 1 2 4\nf 2 3 4\n";}
+    settings.pins.clear();
+    settings.pathB=(dir/"reordered.obj").u8string();
+    aligned=false;
+    auto reordered=RunTrueMorphBake(settings,recordAlignment);
+    CHECK(reordered.ok && reordered.shared && !reordered.matchedByOrder && aligned);
+}
+
 int main() {
     try {
         auto dir=fs::absolute("export_test_data");fs::create_directories(dir);
+        TestPlantedBase(dir);
         Tetra(dir/"a.obj");Tetra(dir/"b.obj",0.6f);
         MorphProject p;p.assets={{"first",(dir/"a.obj").u8string()},{"second",(dir/"b.obj").u8string()}};
         p.keys={"first","second","first"};p.segments.resize(2);p.selected=1;
@@ -120,6 +195,19 @@ int main() {
         }
         auto texture=std::make_shared<Texture>();CHECK(texture->LoadFile((dir/"texture.ppm").u8string()));
         Material material;material.texture=texture;baked.dataA.materials={material};
+        // Coincident corners on either side of a seam keep their own UVs,
+        // including when winding repair has swapped the first two indices.
+        MeshData source;
+        source.materials={material};
+        std::vector<glm::vec3> verts={{0,0,0},{1,0,0},{0,1,0},{1,1,0}};
+        source.tris={{verts[0],verts[1],verts[2]},{verts[1],verts[2],verts[3]}};
+        for (auto& tri:source.tris) tri.material=0;
+        source.tris[0].uv1={0.1f,0.2f}; source.tris[1].uv0={0.9f,0.8f};
+        SurfaceColor surface;
+        surface.Build(source,glm::vec3(1));
+        auto uv=PullBackCorners(verts,verts,{0,1,2,2,1,3},surface,surface,true);
+        CHECK(uv[1].uvA==source.tris[0].uv1 && uv[4].uvA==source.tris[1].uv0);
+        CHECK(uv[1].matA==0 && uv[4].matA==0 && uv[4].uvB==uv[4].uvA);
         baked.sharedCorners.resize(baked.sharedIndices.size());
         for(size_t c=0;c<baked.sharedCorners.size();++c) {
             auto& uv=baked.sharedCorners[c];uv.matA=0;uv.uvA=glm::vec2(c%3==1?1:0,c%3==2?1:0);

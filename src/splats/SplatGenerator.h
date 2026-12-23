@@ -4,6 +4,12 @@
 #include "Splat.h"
 #include <vector>
 
+struct SurfaceSample {
+    int face;
+    glm::vec3 bary;
+    glm::vec3 albedo;
+};
+
 class SplatGenerator {
 public:
     // Sample N surface-aligned disk splats from a triangle mesh (area-weighted).
@@ -19,7 +25,8 @@ public:
     static std::vector<Splat> FromMesh(const MeshData& mesh,
                                        int N,
                                        float sizeMul,
-                                       unsigned int seed = 42);
+                                       unsigned int seed = 42, float curvature = 0.0f,
+                                       std::vector<SurfaceSample>* bindings = nullptr);
 
     // Typical tangent std-dev for N splats on this surface (before sizeMul).
     static float BaseSigma(const std::vector<Triangle>& tris, int N);

@@ -17,9 +17,9 @@ void MorphDirector::RestorePaint(int segment, const MorphPaint& saved) {
                     [&](const auto& e) { return e.first == segment; }), savedPaint.end());
     savedPaint.push_back({segment, {saved.points, saved.values}});
     if (slot == segment && !points.empty()) {
-        auto bound = points;
+        auto bound = points;auto indices=surface.indices;
         points.clear(); // Don't overwrite the restored snapshot inside Bind.
-        Bind(bound, cell, segment);
+        Bind(bound, cell, segment);if(!indices.empty())SetSurface(indices);
     }
 }
 
@@ -59,6 +59,7 @@ void MorphDirector::Bind(const std::vector<glm::vec3>& pts, float cellSize, int 
         else          { sp->points.clear(); sp->paint.clear(); }
     }
 
+    surface={}; heatCache.clear();
     points = pts;
     slot = newSlot;
     size_t n = points.size();
@@ -94,6 +95,13 @@ void MorphDirector::UpdateDelay(OriginMode mode) {
 
     if (mode == OriginMode::None) {
         std::fill(heat.begin(), heat.end(), 0.0f);
+    } else if(surfaceAware && !surface.indices.empty()) {
+        unsigned seed=0;
+        auto key=[&](unsigned i){return mode==OriginMode::Clicked?Dist2(points[i],origin):(mode==OriginMode::Top?-points[i].y:points[i].y);};
+        for(unsigned i=1;i<points.size();++i)if(key(i)<key(seed))seed=i;
+        heat=GeometryTools::Distances(surface,{seed});float largest=0;
+        for(float d:heat)if(std::isfinite(d))largest=std::max(largest,d);
+        for(auto& d:heat)d=std::isfinite(d)?d/std::max(largest,1e-8f):1.f;
     } else {
         size_t n = points.size();
         glm::vec3 o = mode == OriginMode::Clicked ? origin : glm::vec3(0.0f);
@@ -128,8 +136,13 @@ void MorphDirector::Combine() {
 void MorphDirector::Paint(const glm::vec3& center, float sign) {
     if (points.empty()) return;
     float r = brushRadius, r2 = r * r;
+    std::vector<float> distances;
+    if(surfaceAware && !surface.indices.empty()) {
+        unsigned seed=0;for(unsigned i=1;i<points.size();++i)if(Dist2(points[i],center)<Dist2(points[seed],center))seed=i;
+        distances=GeometryTools::Distances(surface,{seed});
+    }
     for (size_t i = 0; i < points.size(); ++i) {
-        float d2 = Dist2(points[i], center);
+        float d2 = distances.empty()?Dist2(points[i], center):distances[i]*distances[i];
         if (d2 >= r2) continue;
         float f = 1.0f - std::sqrt(d2) / r;   // soft edge
         paint[i] = std::clamp(paint[i] + sign * brushStrength * f * f, -1.0f, 1.0f);

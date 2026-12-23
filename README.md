@@ -1,5 +1,21 @@
 # Gaussian Cake
 
+## Hybrid morphing
+
+Choose **Hybrid** to keep splats on moving mesh triangles before and after a period of free flight.
+Load [the two-step example](examples/hybrid-flights.gcproject) with **Project & Export → Load**, then press **Bake**.
+The bunny becomes a duck with **Direct** and returns with **Fog**. In **Animation**, select a step,
+move **Detach** and **Reattach**, then drag the colored strip to scrub. Switch looks live.
+
+- **Direct** moves each splat straight to its match and blends their sizes. This is the default.
+- **Fog** uses the same paths. Raise **Fog strength** for a wider, more translucent haze.
+- **Scatter** turns the splats into drifting grains, as in [the original example](examples/hybrid.gcproject).
+
+Set **Mesh motion** to zero to fly between the original shapes. Hybrid accepts two triangle meshes
+even if their topology differs. [Controls, export and limits](docs/ANIMATED_SPLATS.md#hybrid-mesh-attachments).
+
+Opt-in geometry controls now include momentum-preserving form transitions, surface-aware timing, tangent flow, volume correction, curvature sampling and experimental spectral fitting. See [geometry controls and limits](docs/GEOMETRY_CONTROLS.md).
+
 ## Update 11/22/26 Projects and Godot export
 
 Use the **Project & Export** window to save your work or send a morph to Godot:
@@ -7,7 +23,7 @@ Use the **Project & Export** window to save your work or send a morph to Godot:
 - **Project:** click **Save...** or **Load...** to choose a `.gcproject` file.
 - **Form state machine:** connect reusable forms and export one library for all transitions. See the [form guide](docs/FORM_LIBRARIES.md).
 - **GLB:** select a timeline step, then click **Export GLB...** to choose where to save it.
-- **Animated splats:** in Splats mode, use **Export splats...** to write a `.gcsplat`
+- **Animated splats:** in Splats or Hybrid mode, use **Export splats...** to write a `.gcsplat`
   transition. Open `examples/godot/splats.tscn` and press F6 to test playback.
 
 GLB export supports one shared-topology step and keeps the starting appearance.
@@ -25,7 +41,7 @@ Two new OT morphing mode were building on top of the Original Gaussian Cake.
 https://github.com/user-attachments/assets/783fe288-cc6e-4bae-aed0-1fa1abfe2696
 
 
-**Topology Mode**: We first check whether the two models have the sharing topology first, then we uses OT to determine the path for the two mesh's triangle topology and morph into another shape. It uses mesh with more faces as the template, and fits that topology to the other model and show the morph animation.If they don't share the same topology, such as mismatch or different number of genus, it uses the **piecewise** path (below) instead; the SDF path is still there as its own method.
+**Topology mode** checks each pair of poses at bake time. When the welded triangle indices match in order, it follows the corresponding vertices directly. Other compatible pairs use optimal transport (OT) to align the shapes before surface fitting. Auto mode uses the **piecewise** path below for changes in topology, such as opening a hole. SDF is also available as a separate method.
 
 **Piecewise (across a change of genus, holes or parts):** the SDF morph decides where the shape goes, and its in-between solids show *when* the topology changes (parts, genus and cavities are read off the SDF grid with the Euler characteristic, and each change is found by bisection). Between two changes the topology is fixed, so a real mesh can follow the surface: A's mesh up to the first change, B's mesh after the last, and an SDF-surface mesh for any segment in between. The morph switches meshes at each change, so a hole opens at one visible moment and both ends are the exact original meshes. Try `Guassian.obj` → `torus.obj` (genus 0 → 1).
 
@@ -131,17 +147,17 @@ _For this project, I really want to show how theoretical concepts can actually b
 
 ## Animation window (no rigging needed)
 
-In Topology and Splats modes, the **Animation** window on the right lets you direct a morph like a shot. Hover over anything to see what it does.
+In Topology, Splats and Hybrid modes, the **Animation** window on the right lets you direct a morph like a shot. Hover over anything to see what it does.
 
 - **Transport + timeline:** play/pause (Space), jump to the start or end (Home/End), and loop. The track works like a dope sheet:
   - Each shape is a ◆ key, and each step between two shapes is a clip coloured by its style.
   - Click or drag the ruler to scrub, and click a clip to edit that step.
-  - Drag an inner ◆ to retime, and use **+** to add a shape. This works in both modes; in Splats, a timeline can mix meshes and .ply captures, and the steps join seamlessly because a shared shape is the same set of splats on both sides of its key.
+  - Drag an inner ◆ to retime and use **+** to add a shape. In Splats, a timeline can mix meshes and .ply captures. In Splats and Hybrid, a shared mesh uses the same samples on both sides of its key.
   - Right-click a ◆ to change its shape or delete it, or right-click a clip to pick a style.
-- **Step:** the step's two shapes and its length, then style tiles (Classic, Bake, Ripple, Melt, Pop, Dissolve) that show each timing as a curve.
+- **Step** shows the start and end shapes, duration and style tiles. Open either shape dropdown and choose **Browse...** to pick a model from disk. You can also right-click a ◆ and choose **Change shape → Browse...**. Changing a shared key updates both adjoining steps.
 - **Motion:**
   - *Spread from:* all at once, bottom up, top down, or a point you click. *Spread* sets how much the change rolls across the surface.
-  - *Bounce* (overshoot and settle) and *Droop* (mid-change sag) in Topology, or *Clump* and *Puff* in Splats.
+  - *Bounce* (overshoot and settle) and *Droop* (mid-change sag) in Topology, or *Clump* and *Puff* in Splats and Hybrid's Scatter effect.
   - *Easing:* one curve canvas with a **Lead** curve (the parts reached first) and a **Trail** curve (the parts reached last). Link them to use one curve for everything.
 - **Tools** (Alt + drag turns the camera while one is on):
   - **Navigate** (V)
@@ -151,9 +167,11 @@ In Topology and Splats modes, the **Animation** window on the right lets you dir
 
   While a tool is on, the shape shows the timing from orange (first) to blue (last).
 
-Two closed shapes without holes are matched **through a sphere** (Settings → Surface match): both surfaces are flowed onto a sphere (conformalized mean-curvature flow), lined up, and every template vertex is carried onto the target from there, so the template can't fold over itself (visible folds on bunny → head: 345 → 14). Up to 3 pins are honoured exactly by a Möbius map of the sphere, still without folds.
+For steps that need OT fitting, two closed shapes without holes can be matched **through a sphere** (Settings → Surface match): both surfaces are flowed onto a sphere (conformalized mean-curvature flow), lined up, and every template vertex is carried onto the target from there, so the template can't fold over itself (visible folds on bunny → head: 345 → 14). Up to 3 pins are honoured exactly by a Möbius map of the sphere, still without folds.
 
 Shared-topology steps use **rigid in-betweens** by default (Settings → Rigid motion): each triangle turns and stretches on its way rather than moving in a straight line, so parts that rotate keep their size instead of collapsing mid-morph (about 0.5 ms per frame on the CPU for the bunny).
+
+**To press a shape down**, select the tall pose first and the shorter pose second. In **Topology → Settings**, enable **Keep base planted** and click **Bake**. The first key sets the floor for the timeline. **Auto-detect vertex matches** is on by default. The bake shows **Direct** or **OT fit** for each shared step. [Settings and GLB export](docs/PROJECTS_AND_EXPORT.md#press-a-shape-down).
 
 Wave, brush, bounce and pins need a step whose two shapes share one mesh. Steps that change topology (Piecewise/SDF) follow the Lead curve only.
 
@@ -187,10 +205,13 @@ cd build && ./menv
 * OpenGL is loaded with glad (`third_party/glad`), so no GLEW is needed.
 * macOS only offers OpenGL 4.1, so the compute-shader playback is off there and the CPU paths run instead (same results, slower at high counts).
 
-To import your own models (.obj, .glb, .gltf, or 3DGS .ply captures): add them to the `meshes` folder.
+Use **Browse...** in a shape dropdown to open an OBJ, GLB, glTF or PLY file from any folder.
+The model stays in its original location and appears in the list for the rest of the session.
+Saved projects reference the source files, so keep them and any textures together.
+Models in `meshes/` appear automatically at startup. Face-free 3DGS PLY captures work in Splats and Particles.
 
 ### Scripted runs
-`menv --shot out/name --mode topology --a teapot.obj --b bunny.obj --times 0,0.5,1` bakes the morph without clicking, saves `out/name_t0.50.ppm` etc., and exits. Options: `--mode particles|topology|splats`, `--method auto|shared|sdf|piecewise`, `--transport greedy|gaussian|mixture`, `--k <components>`, `--size 1280x800`, `--nogui 1`.
+`menv --shot out/name --mode topology --a teapot.obj --b bunny.obj --times 0,0.5,1` bakes the morph without clicking, saves `out/name_t0.50.ppm` etc., and exits. Options include `--mode particles|topology|splats|hybrid`, `--method auto|shared|sdf|piecewise`, `--transport greedy|gaussian|mixture`, `--k <components>`, `--size 1280x800`, `--nogui 1`. Hybrid also accepts `--detach 0.25 --reattach 0.75 --surface-motion 0.75` and a choice of `--flight direct`, `--flight fog --fog-strength 0.6` or `--flight scatter --scatter 0.12`.
 
 ### Input Bindings
 * ESC — Close application

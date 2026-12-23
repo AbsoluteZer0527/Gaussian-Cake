@@ -100,7 +100,8 @@ GlbExportReport ExportGLB(const std::string& path,const TrueMorphResult& baked,
     }
     Builder out; auto& j=out.j;
     GlbExportReport report; report.targets=targets; report.duration=last;
-    report.warnings.push_back("Uses the fitted template at both ends; original endpoint meshes are not swapped in.");
+    if (!baked.matchedByOrder)
+        report.warnings.push_back("Uses the fitted template at both ends; original endpoint meshes are not swapped in.");
     report.warnings.push_back("Appearance is fixed to the start shape; color and texture transitions are not exported.");
     j["materials"]=Json::array(); j["images"]=Json::array(); j["textures"]=Json::array();
     Json primitives=Json::array();
@@ -179,7 +180,7 @@ GlbExportReport ExportGLB(const std::string& path,const TrueMorphResult& baked,
 }
 
 GlbExportReport ExportProjectGLB(const MorphProject& p,size_t segment,const std::string& path,const BakeProgress& progress) {
-    if(p.mode!=MorphProject::Mode::Topology) throw std::runtime_error("Use .gcsplat export for a Splats project");
+    if(p.mode!=MorphProject::Mode::Topology) throw std::runtime_error("Use .gcsplat export for Splats and Hybrid projects");
     std::string error; if(!ValidateProject(p,error)) throw std::runtime_error(error);
     const auto destination=std::filesystem::weakly_canonical(std::filesystem::u8path(path));
     for(const auto& a:p.assets) {

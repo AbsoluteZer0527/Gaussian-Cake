@@ -6,6 +6,53 @@ addon and the slime game can live in separate repositories, versioning their
 compatibility against this format. No addon installation or native extension is
 needed for this example.
 
+## Hybrid mesh attachments
+
+Open [the Direct and Fog example](../examples/hybrid-flights.gcproject) from **Project & Export → Load** and click
+**Bake**. Or choose **Hybrid** and select a triangle mesh for each key in **Animation**.
+Each step has its own controls, which you can change during playback or while paused.
+Drag the **Source / Free / Target** strip to scrub just that step.
+
+| Control | Effect |
+|---|---|
+| Detach | Ends attachment to the moving source. The default is 25% of the step. |
+| Reattach | Ends free flight and attaches every splat to the moving target. The default is 75%. |
+| Mesh motion | Sets how much the two meshes deform during their attached phases. Set it to zero to hold the exact endpoint shapes outside flight. |
+| Direct | Moves each splat straight to its match. The three radii blend in log space, so each stays between its takeoff and landing sizes. This is the default for new steps. |
+| Fog | Follows the same paths. **Fog strength** widens, thickens and fades each splat most at the midpoint of its travel. Zero matches Direct. The haze comes from overlapping translucent splats. |
+| Scatter | Adds repeatable drift in normalized mesh units and rounds airborne disks into grains. The Scatter slider sets the drift distance. |
+
+On a four-second step the default handoffs are at one and three seconds. Changing
+the duration preserves the percentages. Switching presets keeps the handoffs and flight choice.
+Spread, brush delays and easing run **inside** the free interval. Direct and Fog clamp
+overshooting curves to the two poses. Only Scatter uses Clump, Puff and extra surface
+stretch in flight. Earlier Hybrid projects open in Scatter to preserve their original motion.
+The slider range allows departure at 0% and arrival at 100%. Keep Detach earlier than Reattach.
+
+The baker keeps the sampled triangle, barycentric weights and albedo on each mesh.
+The same one-to-one match that pairs endpoint splats also pairs their attachments.
+Forward and reverse mixture transport guide the source and target vertices partway
+toward one another. Each splat follows its own triangle, including normal changes
+and, with **Area-preserving splats** enabled, an area-based disk size adjustment.
+Flight connects the two deformed poses. The meshes can have different connectivity
+and genus. This is a partial deformation and does not enforce collision-free motion.
+
+Hybrid evaluates motion on the CPU and uses the OpenGL splat renderer. **Rigid mesh motion**
+uses the Topology solver on connected meshes with up to 40,000 triangles. Other meshes
+and failed factorizations use linear vertex motion. Re-bake after changing that setting
+or the splat count. Face-free PLY captures need **Splats** mode. Topology pins, bounce,
+droop, volume and tangent flow apply only to Topology. Hybrid exports a sampled clip
+for the selected step. Editable attachment timing lives in the project.
+
+The CLI and scripted editor accept `--flight direct`, `--flight fog` or `--flight scatter`.
+Without an explicit flight, `--fog-strength` selects Fog and a lone `--scatter` selects Scatter.
+The timing and strength values use fractions in `[0,1]`. Run these commands from the repository root.
+
+```powershell
+./build/Release/gc_cli.exe new --mode hybrid --a meshes/bunny.obj --b meshes/Duck.glb --duration 4 --detach 0.25 --reattach 0.75 --surface-motion 0.6 --flight fog --fog-strength 0.6 --output out/fog.gcproject
+./build/Release/gc_cli.exe export out/fog.gcproject --fps 30 --output out/fog.gcsplat
+```
+
 ## Try the export now
 
 From the repository root, after building:
@@ -118,7 +165,8 @@ Each 56-byte record:
 | 52 | f32 | Straight opacity in [0,1] |
 
 The baker emits frames at `i / fps` and an exact final duration sample, shortening
-the last interval when necessary. Readers must use timestamps. Between samples,
+the last interval when necessary. Hybrid adds samples at both handoffs and the
+midpoint of free flight when these fall between frames. Readers must use timestamps. Between samples,
 linearly interpolate positions, log scales, linear RGB, and opacity; use shortest
 path quaternion SLERP, then exponentiate the interpolated scales. Curve details
 between samples are approximated; raise FPS for fast motion.

@@ -194,7 +194,8 @@ static std::string MeshName(const std::vector<std::string>& names, int mesh) {
 }
 
 void TimelineTrack(const char* id, const MorphTimeline& tl, float progress, bool editKeys, bool canScrub,
-                   const std::vector<std::string>& meshNames, TrackResult& out) {
+                   const std::vector<std::string>& meshNames, const std::vector<std::string>& meshPaths,
+                   TrackResult& out) {
     ImGui::PushID(id);
     const float plusW = editKeys ? ImGui::GetFrameHeight() : 0.0f;
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
@@ -340,11 +341,17 @@ void TimelineTrack(const char* id, const MorphTimeline& tl, float progress, bool
         if (ctxKey >= 0 && ctxKey < (int)tl.keys.size()) {
             ImGui::TextDisabled("%s", MeshName(meshNames, tl.keys[ctxKey]).c_str());
             if (editKeys && ImGui::BeginMenu("Change shape")) {
-                for (int i = 1; i <= (int)meshNames.size(); ++i)
+                if (ImGui::MenuItem("Browse...")) out.shapeKey = ctxKey;
+                ImGui::Separator();
+                for (int i = 1; i <= (int)meshNames.size(); ++i) {
+                    ImGui::PushID(i);
                     if (ImGui::MenuItem(meshNames[i - 1].c_str(), nullptr, tl.keys[ctxKey] == i)) {
                         out.shapeKey = ctxKey;
                         out.shapeMesh = i;
                     }
+                    ImGui::SetItemTooltip("%s", meshPaths[i - 1].c_str());
+                    ImGui::PopID();
+                }
                 ImGui::EndMenu();
             }
             if (editKeys && ImGui::MenuItem("Delete key", nullptr, false, tl.keys.size() > 2)) out.deleteKey = ctxKey;

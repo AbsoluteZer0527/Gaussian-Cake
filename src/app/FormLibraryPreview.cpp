@@ -34,12 +34,14 @@ struct PreparedPair {
     SplatFormLibrary library;
     std::vector<uint32_t> ids;
     FormTransportMap map;
+    std::vector<glm::vec3> velocity;
     size_t target = 0;
 };
 std::future<PreparedPair> refining;
 std::vector<uint32_t> targetIds;
 size_t targetChoice = 0;
 bool refineTransport = false;
+bool momentum = false;
 bool pausedBeforeRefinement = false;
 TopologyFormPlayer topologyPlayer;
 bool panel = false, visible = false, useSplats = false, paused = false, gpu = false;
@@ -76,6 +78,7 @@ PreparedPair CurrentPair(size_t target) {
     pair.library.names = {"current", "destination"};
     pair.library.duration = duration;
     pair.library.forms.push_back(splatPlayer.Current());
+    pair.velocity=splatPlayer.Velocity();
     std::vector<Splat> destination;
     destination.reserve(targetIds.size());
     for (auto id : targetIds)
@@ -132,7 +135,8 @@ void BeginExport() {
 
 void UploadPair() {
     if (HasTopology()) {
-        auto a = EvaluateFormTopology(library->topology, topologyPlayer.StartWeights());
+        topologyPlayer.Seek(0);
+        auto a = topologyPlayer.Current();
         const auto& b = library->topology.forms[topologyPlayer.Target()];
         mesh->InitializeMorph(a.positions, b.positions, library->topology.indices, a.colors,
                               b.colors);
@@ -209,7 +213,9 @@ void UsePair(PreparedPair prepared) {
     transportPair = std::move(prepared.library);
     targetIds = std::move(prepared.ids);
     splatPlayer.Bind(transportPair);
+    splatPlayer.preserveMomentum=momentum;
     splatPlayer.MorphTo(1, activeDuration);
+    if(momentum) splatPlayer.SetStartVelocity(prepared.velocity);
     progress = 0;
     paused = false;
     UploadPair();
@@ -284,6 +290,7 @@ void MorphTo(const std::string& name) {
             UsePair(std::move(pair));
         return;
     }
+    splatPlayer.preserveMomentum=topologyPlayer.preserveMomentum=momentum;
     targetChoice = index;
     // Evaluate only on a retarget: normal GPU playback sends one clock value.
     if (HasSplats()) {
@@ -315,12 +322,15 @@ void Draw(const glm::mat4& view, const glm::mat4& projection) {
     offset[3] = glm::vec4(-previewCenter, 1);
     const auto centeredView = view * offset;
     if (!useSplats) {
-        mesh->morphT = t;
+        if(momentum) { topologyPlayer.Seek(progress);auto pose=topologyPlayer.Current();
+            if(mesh->IsMorphTarget()) mesh->Initialize(pose.positions,library->topology.indices,pose.colors);
+            else mesh->UpdatePositions(pose.positions,pose.colors); }
+        mesh->morphT = momentum?0.f:t;
         mesh->Draw(meshProgram, projection * centeredView);
-    } else if (gpu) {
+    } else if (gpu && !momentum) {
         splats->DrawMorph(t, 1, 0, centeredView, projection);
     } else {
-        EvaluateFormSplats(splatPlayer.Start(), splatPlayer.End(), t, cpuSplats);
+        splatPlayer.Seek(progress);cpuSplats=splatPlayer.Current();
         for (auto& s : cpuSplats)
             for (int k = 0; k < 3; ++k)
                 s.color[k] = DisplayColor(s.color[k]);
@@ -391,6 +401,10 @@ void GUI(bool canPrepare) {
                            [](size_t i) { MorphTo(Names()[i]); });
         if (ImGui::CollapsingHeader("Preview")) {
         ImGui::Checkbox("Show in viewport", &visible);
+        ImGui::BeginDisabled(progress<1);
+        if(ImGui::Checkbox("Preserve position velocity", &momentum)) UploadPair();
+        ImGui::SetItemTooltip("Hermite paths on redirection; may overshoot. Refined mapping preparation still pauses playback. Uses CPU reference preview.");
+        ImGui::EndDisabled();
         ImGui::BeginDisabled(!HasSplats() || !HasTopology());
         ImGui::Checkbox("Gaussian splats", &useSplats);
         ImGui::EndDisabled();

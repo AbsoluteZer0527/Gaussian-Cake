@@ -214,6 +214,7 @@ FormLibraryBundle LoadFormProject(const std::string& path) {
             if(sourceMode) {
                 SplatBakeSettings s;s.pathA=(dir/fs::u8path(forms[0].at("source").get<std::string>())).u8string();s.pathB=(dir/fs::u8path(entry.at("source").get<std::string>())).u8string();
                 s.splatCount=settings.value("count",48000);s.sampleCount=settings.value("samples",1200);s.mixtureK=settings.value("mixtures",8);s.colorMatch=settings.value("color_match",.35f);s.sizeMul=settings.value("size",1.f);
+                s.curvatureSampling=settings.value("curvature_sampling",0.f);
                 s.ply.up=PlyLoadOptions::Up(settings.value("up",0));s.ply.cropRadius=settings.value("crop",100.f);
                 auto bake=RunSplatBake(s);if(!bake.ok)throw std::runtime_error(bake.status);
                 first=std::move(bake.start);endpoint=f==0?first:std::move(bake.end);

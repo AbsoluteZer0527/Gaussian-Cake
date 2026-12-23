@@ -55,9 +55,14 @@ TopologyForm EvaluateFormTopology(const TopologyFormLibrary& library,
 
 // The caller retains the immutable library while a player is bound. Retargeting
 // snapshots the current pose, so an interruption never snaps to an old endpoint.
-// Position continuity is guaranteed; velocity continuity is not implied.
+// Default profile preserves position. Opt-in preserveMomentum carries positional
+// velocity across redirections with a cubic Hermite tangent; it can overshoot.
+// Appearance and orientation retain the endpoint-v1 interpolation contract.
 class SplatFormPlayer {
 public:
+    bool preserveMomentum = false;
+    const std::vector<glm::vec3>& Velocity() const { return velocity; }
+    void SetStartVelocity(const std::vector<glm::vec3>& value);
     void Bind(const SplatFormLibrary& library, size_t initial = 0);
     void MorphTo(size_t target, float duration = -1.0f);
     void Update(float seconds);
@@ -72,12 +77,14 @@ public:
 private:
     const SplatFormLibrary* library = nullptr;
     std::vector<Splat> start, current;
+    std::vector<glm::vec3> startVelocity, velocity;
     size_t target = 0;
     float duration = 1.5f, progress = 1.0f;
 };
 
 class TopologyFormPlayer {
 public:
+    bool preserveMomentum = false;
     void Bind(const TopologyFormLibrary& library, size_t initial = 0);
     void MorphTo(size_t target, float duration = -1.0f);
     void Update(float seconds);
@@ -91,7 +98,7 @@ public:
     bool Active() const { return progress < 1.0f; }
 private:
     const TopologyFormLibrary* library = nullptr;
-    std::vector<float> startWeights, weights;
+    std::vector<float> startWeights, weights, startVelocity, velocity;
     size_t target = 0;
     float duration = 1.5f, progress = 1.0f;
 };

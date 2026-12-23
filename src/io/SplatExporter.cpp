@@ -1,5 +1,6 @@
 #include "SplatExporter.h"
 #include "SplatPlayback.h"
+#include "HybridMorph.h"
 #include "AtomicFile.h"
 #include <algorithm>
 #include <cmath>
@@ -39,6 +40,25 @@ SplatExportReport ExportSplatAnimation(const std::string& path,const SplatBakeRe
         times.push_back(time);
     }
     times.push_back(seg.duration);
+    if (b.hybrid) {
+        const auto& h = seg.hybrid;
+        if (!h.Valid()) throw std::runtime_error("Invalid Hybrid attachment settings");
+        // Preserve the gates and sample the flight even if it fits between
+        // two nominal frames. GCSPLAT readers interpolate by timestamp.
+        const size_t last = times.size() - 1;
+        for (float t : {h.detach, (h.detach + h.reattach) * 0.5f, h.reattach}) {
+            float time = t * seg.duration;
+            // 0.3 * 3 and 27 / 30 can differ by one float. Snap the
+            // interior frame to the gate instead of writing a near-duplicate.
+            size_t index = size_t(std::round(double(time) * fps));
+            if (index > 0 && index < last &&
+                std::abs(times[index] - time) <= std::numeric_limits<float>::epsilon() * time)
+                times[index] = time;
+            else times.push_back(time);
+        }
+        std::sort(times.begin(), times.end());
+        times.erase(std::unique(times.begin(), times.end()), times.end());
+    }
     report.splats=uint32_t(b.start.size()); report.frames=uint32_t(times.size());
     report.duration=seg.duration;
     report.bytes=64ull+4ull*report.frames+56ull*report.splats*report.frames;
@@ -58,7 +78,7 @@ SplatExportReport ExportSplatAnimation(const std::string& path,const SplatBakeRe
     if(hasSH) report.warnings.push_back("Higher-order SH discarded; exported colors are view-independent DC only");
     if(!b.restA.empty()||!b.restB.empty()) report.warnings.push_back("Fixed baked subset at both endpoints; full-resolution rest previews are not exported");
     if(!seg.pins.empty()||seg.style.jiggle>0||seg.style.sag>0)
-        report.warnings.push_back("Pins, spring jiggle and sag do not affect Splats playback; the cache follows the splat preview");
+        report.warnings.push_back("Pins, spring jiggle and sag do not affect splat playback");
     std::vector<glm::vec3> positions;
     positions.reserve(b.start.size()); for(const auto& s:b.start) positions.push_back(s.mean);
     director.Bind(positions,b.waveCell,0); director.UpdateDelay(seg.style.origin);
@@ -70,9 +90,11 @@ SplatExportReport ExportSplatAnimation(const std::string& path,const SplatBakeRe
         for(float time:times) F32(out,time);
         glm::vec3 lo(std::numeric_limits<float>::max()),hi(-std::numeric_limits<float>::max());
         std::vector<Splat> frame;
+        HybridPlayback hybrid;
         for(uint32_t f=0;f<report.frames;++f) {
             float t=times[f]/seg.duration;
-            EvaluateSplatMorph(b,seg.style,delays,areaPreserve,t,frame);
+            if (b.hybrid) hybrid.Evaluate(b,seg,delays,areaPreserve,t,frame);
+            else EvaluateSplatMorph(b,seg.style,delays,areaPreserve,t,frame);
             for(const auto& s:frame) {
                 auto p=s.mean*scale, size=s.scale*scale;
                 if (!(size.x>0&&size.y>0&&size.z>0)) throw std::runtime_error("Splat scales must remain positive");
@@ -94,7 +116,7 @@ SplatExportReport ExportSplatAnimation(const std::string& path,const SplatBakeRe
 
 SplatExportReport ExportProjectSplats(const MorphProject& p,size_t segment,const std::string& path,const BakeProgress& progress) {
     std::string error; if(!ValidateProject(p,error)) throw std::runtime_error(error);
-    if(p.mode!=MorphProject::Mode::Splats) throw std::runtime_error("Choose Splats mode before exporting .gcsplat");
+    if(p.mode==MorphProject::Mode::Topology) throw std::runtime_error("Choose Splats or Hybrid mode before exporting .gcsplat");
     if(std::filesystem::u8path(path).extension()!=".gcsplat") throw std::runtime_error("Splat filename must end in .gcsplat");
     auto destination=std::filesystem::weakly_canonical(std::filesystem::u8path(path));
     for(const auto& a:p.assets) {

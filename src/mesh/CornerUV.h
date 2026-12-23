@@ -15,9 +15,11 @@ struct CornerUV {
 // startPositions, and the same on B from endPositions. A triangle whose
 // corners land on different materials or straddle a UV seam (its uvs spread
 // far more than its size) gets -1 on that side, so it falls back to vertex
-// colours there instead of smearing across the texture.
+// colours there instead of smearing across the texture. With matching mesh
+// order, use the original triangle's own UVs wherever possible, including seams.
 std::vector<CornerUV> PullBackCorners(const std::vector<glm::vec3>& startPositions,
                                       const std::vector<glm::vec3>& endPositions,
                                       const std::vector<unsigned int>& indices,
-                                      const SurfaceColor& colorA, const SurfaceColor& colorB);
+                                      const SurfaceColor& colorA, const SurfaceColor& colorB,
+                                      bool matchedByOrder = false);
 

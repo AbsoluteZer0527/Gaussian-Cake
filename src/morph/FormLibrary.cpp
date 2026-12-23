@@ -1,4 +1,5 @@
 #include "FormLibrary.h"
+#include "MorphPlayback.h"
 #include <algorithm>
 #include <cmath>
 #include <set>
@@ -126,12 +127,18 @@ TopologyForm EvaluateFormTopology(const TopologyFormLibrary& l,const std::vector
 void SplatFormPlayer::Bind(const SplatFormLibrary& l,size_t initial) {
     ValidateFormLibrary(l); Require(initial<l.forms.size(),"Initial form out of range");
     library=&l;target=initial;duration=l.duration;progress=1;start=current=l.forms[initial];
+    velocity.assign(start.size(),glm::vec3(0));startVelocity=velocity;
 }
 void SplatFormPlayer::MorphTo(size_t to,float seconds) {
     Require(library && to<library->forms.size(),"Target form out of range");
     float d=::Duration(seconds,library->duration);
     if(to==target) return;
-    start=current;target=to;duration=d;progress=0;
+    start=current;startVelocity=velocity;if(!preserveMomentum)std::fill(startVelocity.begin(),startVelocity.end(),glm::vec3(0));target=to;duration=d;progress=0;
+}
+void SplatFormPlayer::SetStartVelocity(const std::vector<glm::vec3>& value) {
+    Require(value.size()==start.size(),"Invalid velocity count");
+    for(auto v:value) for(int k=0;k<3;++k) Require(std::isfinite(v[k]),"Invalid velocity");
+    startVelocity=value; Seek(progress);
 }
 const std::vector<Splat>& SplatFormPlayer::End() const {
     Require(library!=nullptr,"No form library bound"); return library->forms.at(target);
@@ -143,17 +150,22 @@ void SplatFormPlayer::Update(float seconds) {
 void SplatFormPlayer::Seek(float p) {
     Require(library && std::isfinite(p),"No form library or invalid progress");
     progress=std::clamp(p,0.f,1.f); EvaluateFormSplats(start,End(),FormEase(progress),current);
+    float t=progress,h=t*(1-t)*(1-t),dh=(1-t)*(1-3*t),de=6*t*(1-t)/duration;
+    for(size_t i=0;i<current.size();++i) {
+        current[i].mean+=duration*h*startVelocity[i];
+        velocity[i]=de*(End()[i].mean-start[i].mean)+dh*startVelocity[i];
+    }
 }
 void TopologyFormPlayer::Bind(const TopologyFormLibrary& l,size_t initial) {
     ValidateFormLibrary(l); Require(initial<l.forms.size(),"Initial form out of range");
     library=&l;target=initial;duration=l.duration;progress=1;
-    weights.assign(l.forms.size(),0);weights[initial]=1;startWeights=weights;
+    weights.assign(l.forms.size(),0);weights[initial]=1;startWeights=weights;velocity.assign(weights.size(),0);startVelocity=velocity;
 }
 void TopologyFormPlayer::MorphTo(size_t to,float seconds) {
     Require(library && to<library->forms.size(),"Target form out of range");
     float d=::Duration(seconds,library->duration);
     if(to==target) return;
-    startWeights=weights;target=to;duration=d;progress=0;
+    startWeights=weights;startVelocity=velocity;if(!preserveMomentum)std::fill(startVelocity.begin(),startVelocity.end(),0);target=to;duration=d;progress=0;
 }
 void TopologyFormPlayer::Update(float seconds) {
     Require(std::isfinite(seconds) && seconds>=0,"Invalid morph delta time");
@@ -162,8 +174,18 @@ void TopologyFormPlayer::Update(float seconds) {
 void TopologyFormPlayer::Seek(float p) {
     Require(library && std::isfinite(p),"No form library or invalid progress");
     progress=std::clamp(p,0.f,1.f); float t=FormEase(progress);
-    for(size_t i=0;i<weights.size();++i) weights[i]=(1-t)*startWeights[i]+(i==target?t:0);
+    for(size_t i=0;i<weights.size();++i) {
+        float end=i==target?1.f:0.f,h=progress*(1-progress)*(1-progress);
+        weights[i]=(1-t)*startWeights[i]+t*end+duration*h*startVelocity[i];
+        velocity[i]=6*progress*(1-progress)/duration*(end-startWeights[i])+(1-progress)*(1-3*progress)*startVelocity[i];
+    }
 }
 TopologyForm TopologyFormPlayer::Current() const {
-    Require(library!=nullptr,"No form library bound"); return EvaluateFormTopology(*library,weights);
+    Require(library!=nullptr,"No form library bound");
+    if(progress>=1.f || (!preserveMomentum && std::all_of(weights.begin(),weights.end(),[](float w){return w>=0;}))) return EvaluateFormTopology(*library,weights);
+    auto appearance=weights;float total=0;for(auto& w:appearance){w=std::max(w,0.f);total+=w;}for(auto& w:appearance)w/=total;
+    auto result=EvaluateFormTopology(*library,appearance);
+    std::fill(result.positions.begin(),result.positions.end(),glm::vec3(0));
+    for(size_t f=0;f<weights.size();++f)for(size_t i=0;i<result.positions.size();++i)result.positions[i]+=weights[f]*library->forms[f].positions[i];
+    result.normals=MorphNormals(result.positions,library->indices);return result;
 }

@@ -1,7 +1,9 @@
 #include "FilePicker.h"
+#include <algorithm>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -16,6 +18,32 @@
 
 namespace fs = std::filesystem;
 namespace {
+struct DialogSpec {
+    bool save;
+    const char* title;
+    const char* description;
+    const char* patterns;
+    const char* extension;  // empty when opening multiple types
+};
+
+DialogSpec SpecFor(FilePick action) {
+    switch (action) {
+    case FilePick::LoadModel:
+        return {false, "Open model", "3D models", "*.obj *.glb *.gltf *.ply", ""};
+    case FilePick::LoadForms:
+        return {false, "Open form project", "Gaussian Cake form project", "*.gcformproject", ".gcformproject"};
+    case FilePick::ExportSplats:
+        return {true, "Export splats", "Animated Gaussian splats", "*.gcsplat", ".gcsplat"};
+    case FilePick::ExportGlb:
+        return {true, "Export GLB", "GLB animation", "*.glb", ".glb"};
+    case FilePick::LoadProject:
+    case FilePick::SaveProject:
+        const bool save = action == FilePick::SaveProject;
+        return {save, save ? "Save project" : "Load project", "Gaussian Cake project", "*.gcproject", ".gcproject"};
+    }
+    throw std::invalid_argument("Unknown file dialog");
+}
+
 fs::path SuggestPath(const std::string& current, const char* extension) {
     auto path = fs::absolute(current.empty() ? fs::u8path(std::string("morph") + extension)
                                             : fs::u8path(current)).lexically_normal();
@@ -47,9 +75,10 @@ struct FreeComString {
     void operator()(wchar_t* value) const { CoTaskMemFree(value); }
 };
 
-std::optional<fs::path> NativePick(GLFWwindow* owner, bool save, bool glb, bool splats, bool forms,
+std::optional<fs::path> NativePick(GLFWwindow* owner, const DialogSpec& spec,
                                   const fs::path& suggested) {
     ComScope com;
+    const bool save = spec.save;
     IFileDialog* raw = nullptr;
     Check(CoCreateInstance(save ? CLSID_FileSaveDialog : CLSID_FileOpenDialog,
                            nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&raw)));
@@ -58,17 +87,16 @@ std::optional<fs::path> NativePick(GLFWwindow* owner, bool save, bool glb, bool 
     Check(dialog->GetOptions(&options));
     Check(dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
         FOS_NOCHANGEDIR | (save ? FOS_OVERWRITEPROMPT | FOS_STRICTFILETYPES : FOS_FILEMUSTEXIST)));
-    const COMDLG_FILTERSPEC filter = forms
-        ? COMDLG_FILTERSPEC{L"Gaussian Cake form project (*.gcformproject)", L"*.gcformproject"}
-        : splats
-        ? COMDLG_FILTERSPEC{L"Animated Gaussian splats (*.gcsplat)", L"*.gcsplat"}
-        : glb
-        ? COMDLG_FILTERSPEC{L"GLB animation (*.glb)", L"*.glb"}
-        : COMDLG_FILTERSPEC{L"Gaussian Cake project (*.gcproject)", L"*.gcproject"};
+    // Dialog labels and wildcards are ASCII. The shell separates patterns with semicolons.
+    auto wide = [](std::string_view s) { return std::wstring(s.begin(), s.end()); };
+    auto patterns = wide(spec.patterns);
+    std::replace(patterns.begin(), patterns.end(), L' ', L';');
+    const auto description = wide(spec.description) + L" (" + patterns + L")";
+    const COMDLG_FILTERSPEC filter{description.c_str(), patterns.c_str()};
     Check(dialog->SetFileTypes(1, &filter));
     Check(dialog->SetFileTypeIndex(1));
-    Check(dialog->SetDefaultExtension(forms ? L"gcformproject" : splats ? L"gcsplat" : glb ? L"glb" : L"gcproject"));
-    Check(dialog->SetTitle(forms ? L"Open form project" : splats ? L"Export splats" : glb ? L"Export GLB" : save ? L"Save project" : L"Load project"));
+    if (*spec.extension) Check(dialog->SetDefaultExtension(wide(spec.extension + 1).c_str()));
+    Check(dialog->SetTitle(wide(spec.title).c_str()));
 
     IShellItem* rawFolder = nullptr;
     Check(SHCreateItemFromParsingName(suggested.parent_path().c_str(), nullptr,
@@ -94,29 +122,20 @@ std::optional<fs::path> NativePick(GLFWwindow* owner, bool save, bool glb, bool 
 
 std::optional<std::string> PickFile(GLFWwindow* owner, FilePick action,
                                     const std::string& currentPath) {
-    const bool forms = action == FilePick::LoadForms;
-    const bool save = action != FilePick::LoadProject && !forms;
-    const bool glb = action == FilePick::ExportGlb;
-    const bool splats = action == FilePick::ExportSplats;
-    const char* extension = forms ? ".gcformproject" : splats ? ".gcsplat" : glb ? ".glb" : ".gcproject";
+    const auto spec = SpecFor(action);
+    const char* extension = spec.extension;
     const auto suggested = SuggestPath(currentPath, extension);
     fs::path selected;
 #ifdef _WIN32
-    auto result = NativePick(owner, save, glb, splats, forms, suggested);
+    auto result = NativePick(owner, spec, suggested);
     if (!result) return std::nullopt;
     selected = *result;
 #else
     (void)owner;
     if (!pfd::settings::available())
         throw std::runtime_error("No file dialog available. Install zenity or kdialog.");
-    const std::vector<std::string> filters = forms
-        ? std::vector<std::string>{"Gaussian Cake form project", "*.gcformproject"}
-        : splats
-        ? std::vector<std::string>{"Animated Gaussian splats", "*.gcsplat"}
-        : glb
-        ? std::vector<std::string>{"GLB animation", "*.glb"}
-        : std::vector<std::string>{"Gaussian Cake project", "*.gcproject"};
-    if (save) {
+    const std::vector<std::string> filters = {spec.description, spec.patterns};
+    if (spec.save) {
 #ifdef __APPLE__
         // AppleScript's default name is a filename, not a POSIX path. Its native
         // panel retains the last folder; do not put slashes in the name field.
@@ -124,16 +143,16 @@ std::optional<std::string> PickFile(GLFWwindow* owner, FilePick action,
 #else
         const auto initial = suggested.u8string();
 #endif
-        auto path = pfd::save_file(splats ? "Export splats" : glb ? "Export GLB" : "Save project", initial, filters).result();
+        auto path = pfd::save_file(spec.title, initial, filters).result();
         if (path.empty()) return std::nullopt;
         selected = fs::u8path(path);
     } else {
-        auto paths = pfd::open_file("Load project", suggested.parent_path().u8string(), filters).result();
+        auto paths = pfd::open_file(spec.title, suggested.parent_path().u8string(), filters).result();
         if (paths.empty()) return std::nullopt;
         selected = fs::u8path(paths.front());
     }
 #endif
-    if (save && selected.extension() != extension) {
+    if (spec.save && selected.extension() != extension) {
         auto normalized = selected;
         auto suffix = normalized.extension().u8string();
         for (auto& c : suffix) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';

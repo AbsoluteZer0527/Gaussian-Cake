@@ -1,5 +1,21 @@
 #include "MorphTimeline.h"
 #include <algorithm>
+#include <stdexcept>
+
+const char* HybridFlightName(HybridFlight flight) {
+    switch (flight) {
+        case HybridFlight::Direct:  return "direct";
+        case HybridFlight::Fog:     return "fog";
+        case HybridFlight::Scatter: return "scatter";
+    }
+    throw std::invalid_argument("Unknown Hybrid flight");
+}
+
+HybridFlight ParseHybridFlight(const std::string& name) {
+    for (auto flight : {HybridFlight::Direct, HybridFlight::Fog, HybridFlight::Scatter})
+        if (name == HybridFlightName(flight)) return flight;
+    throw std::invalid_argument("Hybrid flight must be direct, fog or scatter");
+}
 
 MorphTimeline::MorphTimeline() {
     keys = { 0, 0 };

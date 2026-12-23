@@ -3,6 +3,7 @@
 #include "MorphStyle.h"
 #include "MorphTimeline.h"
 #include "SurfaceQuery.h"
+#include "GeometryTools.h"
 #include <vector>
 
 struct MorphPaint {
@@ -22,7 +23,7 @@ public:
     // Navigate: turn the camera. StartPoint: click where the change starts.
     // TimingBrush: paint parts to change sooner or later. Pin: pair a point
     // on the start shape with where it must land on the end shape.
-    enum class Tool { Navigate, StartPoint, TimingBrush, Pin };
+    enum class Tool { Navigate, StartPoint, TimingBrush, Pin, Flow };
     Tool tool = Tool::Navigate;
     bool brushLater = false;              // the brush makes parts change later (else sooner)
 
@@ -49,6 +50,8 @@ public:
     // its slot: binding the same slot to new points (preview -> baked
     // template) carries the paint over by position; other slots keep theirs.
     void Bind(const std::vector<glm::vec3>& points, float cellSize = 0.0f, int slot = 0);
+    bool surfaceAware = false;
+    void SetSurface(const std::vector<unsigned>& indices) { surface={points,indices}; InvalidateDelay(); }
     bool Bound() const { return !points.empty(); }
     size_t Count() const { return points.size(); }
     const std::vector<glm::vec3>& Points() const { return points; }
@@ -83,6 +86,7 @@ public:
                                          const std::vector<glm::vec3>& pinsOn) const;
 
 private:
+    IndexedMesh surface;
     std::vector<glm::vec3> points;
     std::vector<float> heat, paint, delay, targets, u;
     PointGrid grid;

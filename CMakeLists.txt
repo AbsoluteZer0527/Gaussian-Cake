@@ -34,6 +34,7 @@ add_library(gc_core STATIC
     src/mesh/SurfaceColor.cpp
     src/mesh/MeshFitter.cpp
     src/mesh/Laplacian.cpp
+    src/mesh/GeometryTools.cpp
     src/mesh/SphereMap.cpp
     src/transport/Gaussian.cpp
     src/transport/GaussianMixture.cpp
@@ -46,6 +47,7 @@ add_library(gc_core STATIC
     src/splats/SplatHeat.cpp
     src/splats/SplatBake.cpp
     src/splats/SplatPlayback.cpp
+    src/splats/HybridMorph.cpp
     src/splats/FormTransport.cpp
     src/particles/Particle.cpp
     src/director/MorphCurve.cpp
@@ -148,6 +150,9 @@ endif()
 
 if(GC_BUILD_TESTS)
     enable_testing()
+    add_executable(gc_geometry_tests tests/geometry_tests.cpp)
+    target_link_libraries(gc_geometry_tests PRIVATE gc_io)
+    add_test(NAME gc_geometry_tests COMMAND gc_geometry_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     add_executable(gc_tests tests/tests.cpp)
     target_link_libraries(gc_tests PRIVATE gc_core)
     add_test(NAME gc_tests COMMAND gc_tests WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

@@ -12,7 +12,7 @@
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
-#include "OBJLoader.h"
+#include "ModelFile.h"
 #include "MeshSampler.h"
 #include "SplatGenerator.h"
 #include "GaussianMixture.h"
@@ -24,12 +24,12 @@
 #include "GpuTimer.h"
 #include "PerfModel.h"
 #include "SurfaceColor.h"
-#include "PlyMeshLoader.h"
 #include "TexturedMeshRenderer.h"
 #include "MorphTexturedRenderer.h"
 #include "SplatHeat.h"
 #include "SplatBake.h"
 #include "SplatPlayback.h"
+#include "HybridMorph.h"
 #include "SplatExporter.h"
 #include "MorphDirector.h"
 #include "MorphTimeline.h"
@@ -66,6 +66,10 @@ MeshRenderer*   Window::meshRenderer   = nullptr;
 //Render mode
 RenderMode Window::renderMode = RenderMode::Particles;
 
+static bool UsesSplats() {
+    return Window::renderMode == RenderMode::Splats || Window::renderMode == RenderMode::Hybrid;
+}
+
 //True morph state
 MorphMethod Window::morphMethod     = MorphMethod::Auto;
 int         Window::sdfResolution   = 64;
@@ -101,6 +105,7 @@ static TextureCache              g_morphTextures;
 static TextureCache              g_previewTextures;
 static bool                      g_morphShared = false;   // shared topology vs SDF
 static std::vector<glm::vec3>    g_sharedStart, g_sharedEnd;
+static glm::vec2                 g_groundShift(0); // active segment's pin display offsets
 static std::vector<glm::vec3>    g_sharedCurrent;         // CPU path only
 static std::vector<unsigned int> g_sharedIndices;
 static SDFMorph                  g_sdfMorph;
@@ -168,6 +173,8 @@ static void EnsureSplatDelay();
 static void ActivateSplatSegment(int k);
 static int  SplatSegCount();
 static int  ActiveSplatSeg();
+static std::vector<SplatBakeResult> g_splatSegs;
+static HybridPlayback g_hybridPlayback;
 
 // Full-resolution captures on the GPU: [0] = A, [1] = B. Shown while the
 // timeline rests at that end (the morph itself moves a subsample), and [0]
@@ -176,11 +183,13 @@ static SplatRenderer* g_fullSplats[2] = { nullptr, nullptr };
 static bool g_previewOnGpu = false;   // the splat preview lives in g_fullSplats[0]
 
 static bool SplatsOnGpu() {
-    return Window::useGpu && Window::gpuAvailable && Window::splatRenderer->HasKeyframes();
+    return Window::renderMode == RenderMode::Splats && Window::useGpu &&
+           Window::gpuAvailable && Window::splatRenderer->HasKeyframes();
 }
 
 // The GPU splat set to draw this frame, or nullptr for the CPU path.
 static SplatRenderer* GpuSplatSet() {
+    if (Window::renderMode == RenderMode::Hybrid) return nullptr;
     if (!Window::useGpu || !Window::gpuAvailable) return nullptr;
     if (!Window::splatMorphActive) return g_previewOnGpu ? g_fullSplats[0] : nullptr;
     if (!Window::animator->IsTransporting()) {
@@ -202,6 +211,7 @@ int   Window::mixtureK         = 32;
 float Window::sinkhornEps      = 0.05f;
 float Window::posteriorTemp    = 1.0f;
 float Window::colorMatch       = 0.0f;
+static float curvatureSampling=0, spectralWeight=0;
 PlyLoadOptions Window::plyOptions;
 float Window::splatCohesion    = 0.6f;
 bool  Window::splatAreaPreserve = true;
@@ -245,12 +255,11 @@ static void SetBlob(Gaussian& g) {
     g.covariance = Eigen::Matrix3d::Identity();
 }
 
-// Load an OBJ and normalize it to [-1, 1]^3. Returns false on failure.
-// A .ply without faces is a 3D Gaussian Splatting capture (Splats mode only);
+// A .ply without faces is a 3D Gaussian Splatting capture (Splats or Particles);
 // with faces it's a mesh like .obj / .glb. Asked every frame and from the bake
 // thread, so the header check is cached behind a mutex.
 static bool IsCapture(const std::string& path) {
-    if (std::filesystem::path(path).extension() != ".ply") return false;
+    if (ModelFile::Extension(path) != ".ply") return false;
     static std::unordered_map<std::string, bool> known;
     static std::mutex knownMutex;
     std::lock_guard<std::mutex> lock(knownMutex);
@@ -259,21 +268,10 @@ static bool IsCapture(const std::string& path) {
     return it->second;
 }
 
-// Any mesh file (.obj, .glb, .gltf, .ply with faces), with its appearance.
-static bool LoadNormalized(const std::string& path, MeshData& mesh) {
-    auto ext = std::filesystem::path(path).extension();
-    bool ok = (ext == ".glb" || ext == ".gltf") ? GltfLoader::Load(path, mesh)
-            : (ext == ".ply")                   ? PlyMeshLoader::Load(path, mesh)
-                                                : OBJLoader::Load(path, mesh);
-    if (!ok) return false;
-    OBJLoader::Normalize(mesh.tris);
-    return true;
-}
-
 // Geometry only, for the modes that don't use colour yet.
 static bool LoadNormalized(const std::string& path, std::vector<Triangle>& tris) {
     MeshData mesh;
-    if (!LoadNormalized(path, mesh)) return false;
+    if (!ModelFile::LoadNormalized(path, mesh)) return false;
     tris = std::move(mesh.tris);
     return true;
 }
@@ -368,6 +366,7 @@ static bool MatchesQuality(const QualitySettings& s) {
     QualitySettings c = CurrentSettings();
     switch (Window::renderMode) {
         case RenderMode::Splats:
+        case RenderMode::Hybrid:
             return c.splatCount == s.splatCount && c.mixtureK == s.mixtureK && c.sampleCount == s.sampleCount;
         case RenderMode::TriangleMorph:
             return c.sdfResolution == s.sdfResolution;
@@ -412,7 +411,9 @@ static void UpdateQuality() {
 
     // only splats have a learned cost; the other modes take the middle
     int ceiling = SplatCeiling();
-    Window::quality = (Window::renderMode == RenderMode::Splats) ? FitQuality(ceiling) : 0.5f;
+    // Hybrid evaluates moving attachments on the CPU. Start around 12k splats.
+    Window::quality = Window::renderMode == RenderMode::Hybrid ? 0.2f :
+                      Window::renderMode == RenderMode::Splats ? FitQuality(ceiling) : 0.5f;
     ApplySettings(SettingsFor(Window::quality, ceiling));
 }
 
@@ -427,6 +428,18 @@ static int g_previewGen = 0;   // bump to force the preview to rebuild
 
 static std::vector<glm::vec3> ParticleSamples(int index, int count, unsigned int seed);
 
+// Reuse the mesh checked by the file picker when drawing the source preview.
+static const MeshData* PreviewMesh(const std::string& path) {
+    static std::string loadedPath;
+    static MeshData mesh;
+    if (loadedPath != path) {
+        loadedPath.clear();
+        if (!ModelFile::LoadNormalized(path, mesh)) return nullptr;
+        loadedPath = path;
+    }
+    return &mesh;
+}
+
 static void UpdateModePreview() {
     static int lastIndex = -1, lastCount = -1, lastMode = -1, lastGen = -1;
     int mode = (int)Window::renderMode;
@@ -438,24 +451,13 @@ static void UpdateModePreview() {
     lastIndex = idx; lastCount = Window::particleCount;
     lastMode = mode; lastGen = g_previewGen;
 
-    // keep the loaded source so changing the particle count doesn't reload it
-    static MeshData mesh;
-    const std::vector<Triangle>& tris = mesh.tris;
-    static int loadedIndex = -1;
-    bool hasMesh = idx > 0 && idx <= (int)Window::meshPaths.size() &&
-                   !IsCapture(Window::meshPaths[idx - 1]);   // captures: Splats mode only
-    if (hasMesh && loadedIndex != idx) {
-        if (LoadNormalized(Window::meshPaths[idx - 1], mesh)) {
-            loadedIndex = idx;
-        } else {
-            hasMesh = false;
-            loadedIndex = -1;
-        }
-    }
+    const MeshData* mesh = nullptr;
+    if (idx > 0 && idx <= (int)Window::meshPaths.size() && !IsCapture(Window::meshPaths[idx - 1]))
+        mesh = PreviewMesh(Window::meshPaths[idx - 1]);
 
-    if (Window::renderMode == RenderMode::TriangleMorph && hasMesh) {
+    if (Window::renderMode == RenderMode::TriangleMorph && mesh) {
         IndexedMesh m;
-        MeshTopology::Build(tris, m);
+        MeshTopology::Build(mesh->tris, m);
         if (!g_previewMesh) {
             g_previewMesh = new MeshRenderer();
             g_previewMesh->diffuseColor = Window::meshRenderer->diffuseColor;
@@ -463,18 +465,18 @@ static void UpdateModePreview() {
         g_previewMesh->alpha = 1.0f;
         g_previewMesh->Initialize(m.verts, m.indices);
         SetPickSurface(m.verts, m.indices);
-        g_previewIsTextured = mesh.HasAppearance();
+        g_previewIsTextured = mesh->HasAppearance();
         if (g_previewIsTextured) {
             if (!g_previewTextured) g_previewTextured = new TexturedMeshRenderer();
             g_previewTextures.Clear();
-            g_previewTextured->Initialize(mesh, g_previewTextures);
+            g_previewTextured->Initialize(*mesh, g_previewTextures);
         }
         return;
     }
 
-    if (hasMesh) {
+    if (mesh) {
         // same samples the mesh-to-mesh particle bake starts from
-        Window::particleSystem->SpawnAt(MeshSampler::Sample(tris, Window::particleCount));
+        Window::particleSystem->SpawnAt(MeshSampler::Sample(mesh->tris, Window::particleCount));
     } else if (idx > 0 && idx <= (int)Window::meshPaths.size()) {
         // a .ply capture: points drawn from its splats
         Window::particleSystem->SpawnAt(ParticleSamples(idx, Window::particleCount, 42u));
@@ -497,18 +499,29 @@ static void ScanMeshes() {
     if (fs::is_directory(meshDir)) {
         std::vector<std::string> found;
         for (const auto& entry : fs::directory_iterator(meshDir)) {
-            auto ext = entry.path().extension();
-            if (entry.is_regular_file() &&
-                (ext == ".obj" || ext == ".ply" || ext == ".glb" || ext == ".gltf")) {
-                found.push_back(entry.path().string());
-            }
+            const auto path = entry.path().u8string();
+            if (entry.is_regular_file() && ModelFile::IsSupported(path)) found.push_back(path);
         }
         std::sort(found.begin(), found.end());
         for (const auto& p : found) {
             Window::meshPaths.push_back(p);
-            Window::meshNames.push_back(fs::path(p).filename().string());
+            Window::meshNames.push_back(fs::u8path(p).filename().u8string());
         }
     }
+}
+
+// Projects and the file picker can both refer to a file already in meshes/.
+// Append new files so that every existing timeline key keeps its index.
+static int RegisterModel(const std::string& path) {
+    namespace fs = std::filesystem;
+    const auto file = fs::u8path(path);
+    for (size_t i = 0; i < Window::meshPaths.size(); ++i) {
+        std::error_code ec;
+        if (fs::equivalent(file, fs::u8path(Window::meshPaths[i]), ec)) return int(i) + 1;
+    }
+    Window::meshPaths.push_back(path);
+    Window::meshNames.push_back(file.filename().u8string());
+    return int(Window::meshPaths.size());
 }
 
 // Constructors and desctructors
@@ -524,7 +537,7 @@ bool Window::initializeProgram() {
     return true;
 }
 
-// Find the index of a mesh filename in meshNames (returns 0 if not found â†’ "(blob)").
+// Find the index of a mesh filename in meshNames (returns 0 if not found → "(blob)").
 // meshIndex 0 is the blob sentinel, so real meshes are at index (position_in_meshNames + 1).
 static int FindMeshIndex(const std::string& filename) {
     for (size_t i = 0; i < Window::meshNames.size(); ++i) {
@@ -675,10 +688,14 @@ static void SyncTimelineKeys() {
         boundGen = g_pickGen;
         // slot 0: the preview is the first key; -1 while the Pin tool shows the end shape
         Window::director.Bind(g_pickPoints, 0.0f, g_previewIndexOverride >= 0 ? -1 : 0);
+        if(!g_pickIndices.empty())Window::director.SetSurface(g_pickIndices);
         g_directorBoundToPreview = true;
     }
-    if (g_directorBoundToPreview && Window::renderMode == RenderMode::TriangleMorph)
+    if (g_directorBoundToPreview && Window::renderMode == RenderMode::TriangleMorph) {
+        bool aware=tl.segs[tl.selected].style.surfaceAware;
+        if(Window::director.surfaceAware!=aware){Window::director.surfaceAware=aware;Window::director.InvalidateDelay();}
         Window::director.UpdateDelay(tl.segs[tl.selected].style.origin);
+    }
 }
 
 void Window::idleCallback() {
@@ -710,59 +727,65 @@ void Window::idleCallback() {
         animator->transportDuration = timeline.Total();
         MorphTimeline::Place place = timeline.Locate(animator->GetProgress());
         ActivateSplatSegment(std::min(place.seg, SplatSegCount() - 1));
-        const MorphStyle& style = timeline.segs[std::clamp(ActiveSplatSeg(), 0, (int)timeline.segs.size() - 1)].style;
+        const auto& step = timeline.segs[std::clamp(ActiveSplatSeg(), 0, (int)timeline.segs.size() - 1)];
+        const MorphStyle& style = step.style;
         float e = place.local;
         splatWave     = style.wave;
         splatCohesion = style.cohesion;
         g_splatMidGrow = style.midGrow;
         EnsureSplatDelay();
 
-        // Each splat's clock this frame (SplatClockAt):
-        //   cohesion: splats follow the neighbour-smoothed displacement and add
-        //     their own correction late (g = e^cohesionExp grows slowly, then
-        //     reaches 1); cohesion 0 -> g = e -> plain straight lines.
-        //   grow: splats spread apart while travelling, so they grow a little
-        //     mid-flight (exact size at both ends).
-        //   heat wave: each splat starts when the wave reaches it (its delay).
-        //   curves: then the style's timing curve (early / late blended by the delay).
-        float cohesionExp = 1.0f + 4.0f * splatCohesion;
-        bool smooth = splatSmoothDisp.size() == splatCurrent.size();
-        bool hasDelay = splatDelay.size() == splatCurrent.size();
-        bool wave = splatWave > 0.0f && hasDelay;
-        float waveWidth = wave ? splatWave : 0.0f;
+        if (renderMode == RenderMode::Hybrid) {
+            g_hybridPlayback.Evaluate(g_splatSegs[ActiveSplatSeg()], step, splatDelay,
+                                      splatAreaPreserve, e, splatCurrent);
+        } else {
+            // Each splat's clock this frame (SplatClockAt):
+            //   cohesion: splats follow the neighbour-smoothed displacement and add
+            //     their own correction late (g = e^cohesionExp grows slowly, then
+            //     reaches 1); cohesion 0 -> g = e -> plain straight lines.
+            //   grow: splats spread apart while travelling, so they grow a little
+            //     mid-flight (exact size at both ends).
+            //   heat wave: each splat starts when the wave reaches it (its delay).
+            //   curves: then the style's timing curve (early / late blended by the delay).
+            float cohesionExp = 1.0f + 4.0f * splatCohesion;
+            bool smooth = splatSmoothDisp.size() == splatCurrent.size();
+            bool hasDelay = splatDelay.size() == splatCurrent.size();
+            bool wave = splatWave > 0.0f && hasDelay;
+            float waveWidth = wave ? splatWave : 0.0f;
 
-        // GPU path: splat_prep.comp runs the loop below for every splat
-        g_splatE = e;
-        splatRenderer->SetClock(waveWidth, cohesionExp, g_splatMidGrow, &style.early, &style.late);
-        size_t cpuCount = SplatsOnGpu() ? 0 : splatCurrent.size();
+            // GPU path: splat_prep.comp runs the loop below for every splat
+            g_splatE = e;
+            splatRenderer->SetClock(waveWidth, cohesionExp, g_splatMidGrow, &style.early, &style.late);
+            size_t cpuCount = SplatsOnGpu() ? 0 : splatCurrent.size();
 
-        // Area-preserving size: each splat's tangent size also follows the OT
-        // map's own area stretch, s_i^(4t(1-t)): 1 at both ends, s_i halfway.
-        bool stretch = splatAreaPreserve && splatStretch.size() == splatCurrent.size();
-        g_splatStretchOn = splatAreaPreserve ? 1.0f : 0.0f;
+            // Area-preserving size: each splat's tangent size also follows the OT
+            // map's own area stretch, s_i^(4t(1-t)): 1 at both ends, s_i halfway.
+            bool stretch = splatAreaPreserve && splatStretch.size() == splatCurrent.size();
+            g_splatStretchOn = splatAreaPreserve ? 1.0f : 0.0f;
 
-        const glm::vec3 camPos = glm::vec3(glm::inverse(Cam->GetViewMtx())[3]);
-        for (size_t i = 0; i < cpuCount; ++i) {
-            const Splat& a = splatStart[i];
-            const Splat& b = splatEnd[i];
-            Splat& s = splatCurrent[i];
+            const glm::vec3 camPos = glm::vec3(glm::inverse(Cam->GetViewMtx())[3]);
+            for (size_t i = 0; i < cpuCount; ++i) {
+                const Splat& a = splatStart[i];
+                const Splat& b = splatEnd[i];
+                Splat& s = splatCurrent[i];
 
-            float delay = hasDelay ? splatDelay[i] : 0.0f;
-            SplatClock clock = SplatClockAt(e, waveWidth, delay, cohesionExp, g_splatMidGrow,
-                                            &style.early, &style.late);
+                float delay = hasDelay ? splatDelay[i] : 0.0f;
+                SplatClock clock = SplatClockAt(e, waveWidth, delay, cohesionExp, g_splatMidGrow,
+                                                &style.early, &style.late);
 
-            s = EvaluateSplat(a, b, smooth ? &splatSmoothDisp[i] : nullptr,
-                              stretch ? splatStretch[i] : 1.0f, clock);
-            if (SplatRenderer::shDegree > 0 && (!SH::IsZero(a.sh) || !SH::IsZero(b.sh))) {
-                // view-dependent colour, turned with the splat (as in splat_prep.comp)
-                glm::vec3 local = glm::transpose(glm::mat3_cast(s.rot)) * glm::normalize(s.mean - camPos);
-                int deg = SplatRenderer::shDegree;
-                glm::vec3 ca = glm::max(a.color + SH::Eval(a.sh, deg, glm::mat3_cast(a.rot) * local), 0.0f);
-                glm::vec3 cb = glm::max(b.color + SH::Eval(b.sh, deg, glm::mat3_cast(b.rot) * local), 0.0f);
-                s.color = glm::clamp(glm::mix(ca, cb, clock.e), 0.0f, 1.0f);
-                s.sh    = SH::Zero();   // already in the colour
-            } else {
-                s.color = glm::mix(a.color, b.color, clock.e);
+                s = EvaluateSplat(a, b, smooth ? &splatSmoothDisp[i] : nullptr,
+                                  stretch ? splatStretch[i] : 1.0f, clock);
+                if (SplatRenderer::shDegree > 0 && (!SH::IsZero(a.sh) || !SH::IsZero(b.sh))) {
+                    // view-dependent colour, turned with the splat (as in splat_prep.comp)
+                    glm::vec3 local = glm::transpose(glm::mat3_cast(s.rot)) * glm::normalize(s.mean - camPos);
+                    int deg = SplatRenderer::shDegree;
+                    glm::vec3 ca = glm::max(a.color + SH::Eval(a.sh, deg, glm::mat3_cast(a.rot) * local), 0.0f);
+                    glm::vec3 cb = glm::max(b.color + SH::Eval(b.sh, deg, glm::mat3_cast(b.rot) * local), 0.0f);
+                    s.color = glm::clamp(glm::mix(ca, cb, clock.e), 0.0f, 1.0f);
+                    s.sh    = SH::Zero();   // already in the colour
+                } else {
+                    s.color = glm::mix(a.color, b.color, clock.e);
+                }
             }
         }
     } else if (trueMorphActive) {
@@ -797,7 +820,10 @@ static void DrawDirectorOverlay() {
         showB = place.local >= 0.5f;
     }
     std::vector<glm::vec3> pins;
-    for (const MorphPin& p : tl.segs[seg].pins) pins.push_back(showB ? p.onB : p.onA);
+    for (const MorphPin& p : tl.segs[seg].pins) {
+        pins.push_back(showB ? p.onB : p.onA);
+        if (Window::trueMorphActive) pins.back().y += showB ? g_groundShift.y : g_groundShift.x;
+    }
 
     static int lastGen = -1, lastVersion = -1;
     static size_t lastPins = (size_t)-1;
@@ -830,13 +856,13 @@ void Window::displayCallback(GLFWwindow* window) {
     } else if (!FormPreview::Preparing()) {
     auto cpuStart = std::chrono::steady_clock::now();
     UpdateQuality();
-    if (renderMode == RenderMode::Splats && !splatMorphActive) UpdateSplatPreview();
+    if (UsesSplats() && !splatMorphActive) UpdateSplatPreview();
 
     // GPU splats time their own passes (timer queries can't nest)
-    SplatRenderer* gpuSet = (renderMode == RenderMode::Splats) ? GpuSplatSet() : nullptr;
+    SplatRenderer* gpuSet = UsesSplats() ? GpuSplatSet() : nullptr;
     if (!gpuSet) g_drawTimer->Begin();
 
-    if (renderMode == RenderMode::Splats) {
+    if (UsesSplats()) {
         if (gpuSet == splatRenderer)
             splatRenderer->DrawMorph(g_splatE, 1.0f, g_splatStretchOn, Cam->GetViewMtx(), Cam->GetProjectMtx());
         else if (gpuSet)   // a full capture: start == end, so the time doesn't matter.
@@ -929,7 +955,7 @@ void Window::SaveScreenshot(const std::string& path, int w, int h) {
 // OT pipeline
 
 // Greedy approximate discrete OT: match each point in ptsA to the nearest
-// unmatched point in ptsB. O(N^2) â€” fine for N <= 2000 on a single Bake click.
+// unmatched point in ptsB. O(N^2) — fine for N <= 2000 on a single Bake click.
 static std::vector<glm::vec3> GreedyDiscreteOT(
     const std::vector<glm::vec3>& ptsA,
     const std::vector<glm::vec3>& ptsB)
@@ -944,7 +970,7 @@ static std::vector<glm::vec3> GreedyDiscreteOT(
         for (int j = 0; j < (int)ptsB.size(); j++) {
             if (used[j]) continue;
             glm::vec3 d = ptsA[i] - ptsB[j];
-            float dist = glm::dot(d, d); // squared distance â€” avoids sqrt
+            float dist = glm::dot(d, d); // squared distance — avoids sqrt
             if (dist < bestDist) { bestDist = dist; bestJ = j; }
         }
         result[i]   = ptsB[bestJ];
@@ -1028,12 +1054,12 @@ static std::string SplatBakeKey(const SplatBakeSettings& st) {
            std::to_string(st.splatCount) + "|" + std::to_string(st.sampleCount) + "|" +
            std::to_string(st.mixtureK) + "|" + std::to_string(st.sizeMul) + "|" +
            std::to_string(st.sinkhornEps) + "|" + std::to_string(st.posteriorTemp) + "|" +
-           std::to_string(st.colorMatch);
+           std::to_string(st.colorMatch)+"|"+std::to_string(st.curvatureSampling) +
+           (st.hybrid ? (st.rigid ? "|hybrid-rigid" : "|hybrid-linear") : "|splats");
 }
 
 // The splat timeline: one bake per step (key k -> key k + 1), like Topology.
 // Steps whose settings didn't change since the last bake are kept.
-static std::vector<SplatBakeResult> g_splatSegs;
 static std::vector<std::string>     g_splatSegKeys;
 static std::vector<std::string>     g_splatLaunchKeys;
 static std::vector<int>             g_splatLaunchIdx;   // steps the running bake computes
@@ -1053,9 +1079,11 @@ static SplatBakeSettings SplatSettings(int k, int count) {
     st.sizeMul       = Window::splatSizeMul;
     st.sinkhornEps   = Window::sinkhornEps;
     st.posteriorTemp = Window::posteriorTemp;
-    st.colorMatch    = Window::colorMatch;
+    st.colorMatch    = Window::colorMatch;st.curvatureSampling=curvatureSampling;
     st.ply           = Window::plyOptions;
     st.heatWave      = false;   // the director computes the delays (EnsureSplatDelay)
+    st.hybrid        = Window::renderMode == RenderMode::Hybrid;
+    st.rigid         = Window::rigidInBetweens;
     return st;
 }
 
@@ -1073,7 +1101,9 @@ static int TimelineSplatCount() {
     return count;
 }
 
+static bool TimelineBakeable();
 static bool SplatTimelineBakeable() {
+    if (Window::renderMode == RenderMode::Hybrid) return TimelineBakeable();
     for (int key : Window::timeline.keys)
         if (key <= 0 || key > (int)Window::meshPaths.size()) return false;
     return Window::timeline.keys.size() >= 2;
@@ -1094,7 +1124,7 @@ static void ActivateSplatSegment(int k) {
     Window::splatDelay.clear();   // the director fills it (EnsureSplatDelay)
     Window::splatCurrent    = Window::splatStart;
     g_splatWaveCell         = r.waveCell;
-    if (Window::gpuAvailable)
+    if (Window::gpuAvailable && !r.hybrid)
         Window::splatRenderer->UploadKeyframes(Window::splatStart, Window::splatEnd, Window::splatSmoothDisp,
                                                Window::splatStretch, Window::splatDelay);
 }
@@ -1186,19 +1216,19 @@ void Window::PollSplatBake() {
     }
     for (const SplatBakeResult& res : baked) {
         if (!res.ok) {
-            std::cerr << "[Splats] bake failed: could not load meshes\n";
+            std::cerr << "[Splats] bake failed: " << res.status << "\n";
             return;
         }
         if (res.cleanedA > 0) RecordCleanedCount(CaptureKey(res.pathA, res.ply), res.cleanedA);
         if (res.cleanedB > 0) RecordCleanedCount(CaptureKey(res.pathB, res.ply), res.cleanedB);
     }
     // user pressed Reset or left Splats mode while the bake was running
-    if (g_bakeLaunchEpoch != g_bakeEpoch || renderMode != RenderMode::Splats) return;
+    if (g_bakeLaunchEpoch != g_bakeEpoch || !UsesSplats()) return;
 
     double ms = 0.0;
     for (const SplatBakeResult& r : baked) {
         ms += r.ms;
-        g_perf.ObserveBake((int)r.start.size(), r.ms - r.loadMs);
+        if (!r.hybrid) g_perf.ObserveBake((int)r.start.size(), r.ms - r.loadMs);
         std::cout << "[Splats] baked " << r.start.size() << " matched splats (" << r.pathA << " -> " << r.pathB
                   << "), K=" << mixtureK << ", mean match distance " << r.meanMatchDist << ", " << r.ms << " ms\n";
     }
@@ -1243,7 +1273,7 @@ static void EnsureSplatDelay() {
     if (d.DelayVersion() == g_splatDelayVersion && Window::splatDelay.size() == start.size()) return;
     g_splatDelayVersion = d.DelayVersion();
     Window::splatDelay = d.Delay();
-    if (Window::gpuAvailable)   // the delays live in the GPU keyframes too
+    if (Window::gpuAvailable && Window::renderMode == RenderMode::Splats)
         Window::splatRenderer->UploadKeyframes(start, Window::splatEnd, Window::splatSmoothDisp,
                                                Window::splatStretch, Window::splatDelay);
 }
@@ -1322,7 +1352,7 @@ static void UpdateCapturePreview(const std::string& path, bool gpu, bool resume)
 // morph is baked. Regenerates only when the inputs change.
 void Window::UpdateSplatPreview() {
     static int   lastIndex = -1, lastCount = -1, lastGen = -1;
-    static float lastSize  = -1.0f;
+    static float lastSize  = -1.0f, lastCurvature = -1.0f;
     static bool  lastWasCapture = false;
 
     bool hasShape = meshIndexA > 0 && meshIndexA <= (int)meshPaths.size();
@@ -1335,22 +1365,18 @@ void Window::UpdateSplatPreview() {
     lastWasCapture = false;
     g_previewOnGpu = false;
 
-    if (lastIndex == meshIndexA && lastCount == splatCount && lastSize == splatSizeMul &&
+    if (lastIndex == meshIndexA && lastCount == splatCount && lastSize == splatSizeMul && lastCurvature == curvatureSampling &&
         lastGen == splatPreviewGen)
         return;
     lastIndex = meshIndexA; lastCount = splatCount; lastSize = splatSizeMul;
+    lastCurvature = curvatureSampling;
     lastGen = splatPreviewGen;
 
     if (hasShape) {
-        // keep the loaded mesh so dragging the count/size sliders doesn't reload it
-        static MeshData mesh;
-        static int loadedIndex = -1;
-        if (loadedIndex != meshIndexA) {
-            loadedIndex = -1;
-            if (!LoadNormalized(meshPaths[meshIndexA - 1], mesh)) return;
-            loadedIndex = meshIndexA;
-        }
-        splatCurrent = SplatGenerator::FromMesh(mesh, splatCount, splatSizeMul, 42u);
+        const MeshData* mesh = PreviewMesh(meshPaths[meshIndexA - 1]);
+        if (!mesh) return;
+        splatCurrent = SplatGenerator::FromMesh(*mesh, splatCount, splatSizeMul,
+                                                SplatShapeSeed(meshPaths[meshIndexA - 1]), curvatureSampling);
     } else {
         // Blob: round splats sampled from the default isotropic Gaussian
         Gaussian blob;
@@ -1373,7 +1399,7 @@ void Window::ComputeOTAndSpawnParticles() {
     const std::string& pathA = hasMeshA ? meshPaths[meshIndexA - 1] : "";
     const std::string& pathB = hasMeshB ? meshPaths[meshIndexB - 1] : "";
 
-    if (renderMode == RenderMode::Splats) {
+    if (UsesSplats()) {
         BakeSplatTimeline();
         return;
     }
@@ -1443,11 +1469,8 @@ void Window::ComputeOTAndSpawnParticles() {
 
 // ---- True morph: one surface going from A to B ----
 //
-// Shared topology: the denser mesh is the template. The Gaussian OT map gives
-// a rough affine alignment, then MeshFitter deforms the template onto the
-// other surface, so both shapes have the same vertices and the morph is a
-// per-vertex lerp. This needs both meshes to have the same topology (one
-// part, same genus, same number of holes).
+// Shared topology: use the original vertex pairs when welded triangle order
+// matches. Otherwise Gaussian OT aligns a template for surface fitting.
 //
 // SDF: for every other pair, blend OT-aligned signed distance fields and
 // re-mesh each frame. Holes and parts can appear and disappear.
@@ -1459,6 +1482,8 @@ static PiecewiseMorph g_piecewise;
 static RigidInterp    g_rigid;        // rigid in-betweens of the active shared step (built on first use)
 bool Window::rigidInBetweens = true;
 bool Window::sphereMatch = true;
+bool Window::groundBase = false;
+bool Window::matchOrder = TrueMorphSettings{}.matchOrder;
 static bool g_morphPiecewise = false;
 static int  g_pieceShown = -1;   // segment the mesh renderer holds
 
@@ -1487,11 +1512,12 @@ static int g_activeSeg = -1;                       // segment whose data is in t
 static std::string MorphBakeKey(const TrueMorphSettings& st) {
     return st.pathA + "|" + st.pathB + "|" + std::to_string((int)st.method) + "|" +
            std::to_string(st.sdfResolution) + "|" + std::to_string(st.sampleCount) + "|" + std::to_string(st.seed) + "|" +
-           std::to_string(st.fitStiffness) + "|" + std::to_string((int)st.fitCotan) + "|" +
+           std::to_string(st.spectralWeight)+"|"+std::to_string(st.fitStiffness) + "|" + std::to_string((int)st.fitCotan) + "|" +
            std::to_string(st.mixtureK) + "|" + std::to_string(st.sinkhornEps) + "|" +
            std::to_string(st.posteriorTemp) + "|" +
            std::to_string(st.fallbackColor.x) + "," + std::to_string(st.fallbackColor.y) + "," +
-           std::to_string(st.fallbackColor.z) + PinKey(st.pins) + (st.sphereMatch ? "|sphere" : "");
+           std::to_string(st.fallbackColor.z) + PinKey(st.pins) + (st.sphereMatch ? "|sphere" : "") +
+           (st.matchOrder ? "|order" : "") + (st.groundBase ? "|floor:" + st.groundReference : "");
 }
 
 // Puts segment k's baked data into the g_morph* globals the playback uses,
@@ -1507,6 +1533,7 @@ static void ActivateSegment(int k) {
     g_sharedIndices = res.sharedIndices;
     g_sharedStart   = res.sharedStart;
     g_sharedEnd     = res.sharedEnd;
+    g_groundShift   = res.groundShift;
     g_sharedCurrent = g_sharedStart;
     g_colorsA            = res.colorsA;
     g_colorsB            = res.colorsB;
@@ -1537,11 +1564,12 @@ static void ActivateSegment(int k) {
     *Window::gaussianA = res.gA;
     *Window::gaussianB = res.gB;
     delete Window::otMap;
-    Window::otMap = new OTMap(res.map);
+    Window::otMap = res.matchedByOrder ? nullptr : new OTMap(res.map);
 
     // The director drives the shared template's vertices, one time each
     if (res.shared) {
         Window::director.Bind(g_sharedStart, 0.0f, k);
+        Window::director.SetSurface(g_sharedIndices);
         g_directorBoundToPreview = false;
     }
     g_morphShown = MorphShown::None;
@@ -1574,13 +1602,16 @@ static TrueMorphSettings SegmentSettings(int k) {
     st.sampleCount   = Window::sampleCount;
     st.seed          = g_projectSeed;
     st.fitStiffness  = Window::fitStiffness;
-    st.fitCotan      = Window::fitCotan;
+    st.fitCotan      = Window::fitCotan;st.spectralWeight=spectralWeight;
     st.mixtureK      = Window::morphMixtureK;
     st.sinkhornEps   = Window::sinkhornEps;
     st.posteriorTemp = Window::posteriorTemp;
     st.fallbackColor = glm::sqrt(Window::meshRenderer->diffuseColor);   // shader.frag's grey, as a display value
     st.pins          = tl.segs[k].pins;
     st.sphereMatch   = Window::sphereMatch;
+    st.matchOrder    = Window::matchOrder;
+    st.groundBase    = Window::groundBase;
+    if (st.groundBase) st.groundReference = Window::meshPaths[tl.keys.front() - 1];
     return st;
 }
 
@@ -1665,7 +1696,7 @@ void Window::PollTrueMorphBake() {
     }
     for (const TrueMorphResult& r : baked) {
         if (!r.ok) {
-            morphStatus = "Bake failed: could not load meshes";
+            morphStatus = "Bake failed: " + r.status;
             return;
         }
     }
@@ -1724,6 +1755,7 @@ void Window::UpdateTrueMorph(float dt) {
     // Shared topology: one time per template vertex (wave, curves, springs)
     const std::vector<float>* u = nullptr;
     if (g_morphShared && director.Count() == g_sharedStart.size()) {
+        if(director.surfaceAware!=style.surfaceAware){director.surfaceAware=style.surfaceAware;director.InvalidateDelay();}
         director.UpdateDelay(style.origin);
         u = &director.Evaluate(local, springDt, style);
     }
@@ -1763,11 +1795,15 @@ void Window::UpdateTrueMorph(float dt) {
         // collapsing on the straight lines. CPU positions, real normals.
         if (rigidInBetweens && !g_rigid.Ready())
             g_rigid.Build(g_sharedStart, g_sharedEnd, g_sharedIndices);
-        if (rigidInBetweens && g_rigid.Ready()) {
+        const auto floorY = g_segResults[place.seg].floorY;
+        if ((rigidInBetweens && g_rigid.Ready()) || style.volume>0 || style.flow!=0 || floorY) {
             static std::vector<float> uniform;
             if (!u) uniform.assign(g_sharedStart.size(), t);
             const std::vector<float>& times = u ? *u : uniform;
-            EvaluateSharedMorph(g_sharedStart, g_sharedEnd, times, style.sag, &g_rigid, g_sharedCurrent);
+            EvaluateSharedMorph(g_sharedStart, g_sharedEnd, times, style.sag, rigidInBetweens?&g_rigid:nullptr, g_sharedCurrent);
+            try { ApplyGeometryStyle(g_sharedStart,g_sharedEnd,g_sharedIndices,local,style,g_sharedCurrent); }
+            catch(const std::exception& e) { static std::string last; if(last!=e.what()){last=e.what();std::cerr<<"[Geometry] "<<last<<"\n";} }
+            if (floorY) PlaceOnFloor(g_sharedCurrent, *floorY);
             if (tools) SetPickSurface(g_sharedCurrent, g_sharedIndices);
             if (g_morphTexturedOn) {   // positions from the solve, textures still blend by time
                 g_morphTextured->SetPositions(g_sharedCurrent, g_sharedIndices);
@@ -1937,17 +1973,56 @@ static void StopAllMorphs() {
     g_previewGen++;
 }
 
-// Source / target picker: entry 0 is the default Gaussian blob, the rest are
-// the .obj files found in meshes/.
+static std::string g_modelError;
+
+// Return the original index on cancel or failure so the bake and pins stay intact.
+static int BrowseModel(int current) {
+    namespace fs = std::filesystem;
+    static std::string lastFolder = "meshes/";
+    g_modelError.clear();
+    try {
+        // When replacing a bundled model, start where the previous model was picked.
+        auto initial = lastFolder;
+        if (current > 0 && fs::u8path(Window::meshPaths[current - 1]).is_absolute())
+            initial = Window::meshPaths[current - 1];
+        auto path = PickFile(glfwGetCurrentContext(), FilePick::LoadModel, initial);
+        if (!path) return current;
+        const auto file = fs::u8path(*path);
+        if (!ModelFile::IsSupported(*path) || !fs::is_regular_file(file))
+            throw std::runtime_error("Choose an OBJ, GLB, glTF or PLY file.");
+        // Check only the header of a capture. Large splat clouds load on a worker.
+        if (IsCapture(*path) ? !PlyLoader::CountSplats(*path) : !PreviewMesh(*path))
+            throw std::runtime_error("Could not read model " + file.filename().u8string());
+        lastFolder = (file.parent_path() / "").u8string();
+        return RegisterModel(*path);
+    } catch (const std::exception& e) {
+        g_modelError = e.what();
+        return current;
+    }
+}
+
+// Browse is an action, separate from the blob (0) and the one-based model list.
 static bool DrawShapeCombo(const char* label, int& meshIndex) {
-    int total = 1 + (int)Window::meshNames.size();
-    auto getter = [](void* data, int idx, const char** out) -> bool {
-        auto* names = static_cast<std::vector<std::string>*>(data);
-        if (idx == 0) { *out = "Gaussian blob"; return true; }
-        if (idx - 1 < (int)names->size()) { *out = (*names)[idx - 1].c_str(); return true; }
-        return false;
-    };
-    return ImGui::Combo(label, &meshIndex, getter, &Window::meshNames, total);
+    const auto& names = Window::meshNames;
+    const char* preview = meshIndex > 0 ? names[meshIndex - 1].c_str() : "Gaussian blob";
+    if (!ImGui::BeginCombo(label, preview)) return false;
+    const bool browse = ImGui::Selectable("Browse...");
+    ImGui::SetItemDefaultFocus();  // keep Browse visible even for a long model list
+    ImGui::SetItemTooltip("Open an OBJ, GLB, glTF or PLY file");
+    ImGui::Separator();
+    int next = meshIndex;
+    for (int i = 0; i <= int(names.size()); ++i) {
+        ImGui::PushID(i);  // different folders can contain the same filename
+        if (ImGui::Selectable(i ? names[i - 1].c_str() : "Gaussian blob", meshIndex == i)) next = i;
+        if (i) ImGui::SetItemTooltip("%s", Window::meshPaths[i - 1].c_str());
+        ImGui::PopID();
+    }
+    ImGui::EndCombo();
+    if (browse) next = BrowseModel(meshIndex);
+    if (next == meshIndex) return false;
+    g_modelError.clear();
+    meshIndex = next;
+    return true;
 }
 
 static void HintText(const char* text) {
@@ -2014,7 +2089,7 @@ static std::string Clock(double seconds) {
     return buf;
 }
 
-// The bake's progress bar. Full: "Step 2/3 Â· Fitting meshes 7/19 Â· 0:42,
+// The bake's progress bar. Full: "Step 2/3 · Fitting meshes 7/19 · 0:42,
 // ~1:10 left" with a tooltip; compact (the Animation window): the step and
 // count only. width < 0: the rest of the row.
 static void DrawBakeProgress(bool compact, float width = -1.0f) {
@@ -2065,14 +2140,14 @@ bool Window::loopPlayback = false;
 static bool CanBakeNow() {
     if (Window::splatBaking || Window::morphBaking) return false;
     if (Window::renderMode == RenderMode::TriangleMorph) return TimelineBakeable();
-    if (Window::renderMode == RenderMode::Splats) return SplatTimelineBakeable();
+    if (UsesSplats()) return SplatTimelineBakeable();
     return true;
 }
 
 // Topology: the shapes, pins or bake settings changed since the last bake.
 static bool TimelineStale() {
     const MorphTimeline& tl = Window::timeline;
-    if (Window::renderMode == RenderMode::Splats) {
+    if (UsesSplats()) {
         if (!Window::splatMorphActive || !SplatTimelineBakeable()) return false;
         if (g_splatSegKeys.size() != tl.segs.size()) return true;
         int count = TimelineSplatCount();
@@ -2138,7 +2213,8 @@ static void PropLabel(const char* label, const char* tooltip) {
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("%s", label);
     if (tooltip) ImGui::SetItemTooltip("%s", tooltip);
-    ImGui::SameLine(ImGui::CalcTextSize("Spread from").x + 2.0f * ImGui::GetStyle().ItemSpacing.x);
+    const char* longest = Window::renderMode == RenderMode::Hybrid ? "Fog strength" : "Spread from";
+    ImGui::SameLine(ImGui::CalcTextSize(longest).x + 2.0f * ImGui::GetStyle().ItemSpacing.x);
     ImGui::SetNextItemWidth(-1.0f);
 }
 
@@ -2148,7 +2224,7 @@ static void PlaceToolWindow(bool project) {
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     static ImVec2 lastDisplay[2] = {ImVec2(-1, -1), ImVec2(-1, -1)};
     static bool lastSplats[2] = {false,false};
-    const bool splats=Window::renderMode==RenderMode::Splats;
+    const bool splats=UsesSplats();
     bool& previousSplats=lastSplats[project?1:0];
     ImVec2& last = lastDisplay[project ? 1 : 0];
     const ImGuiCond cond = display.x != last.x || display.y != last.y || previousSplats!=splats
@@ -2166,7 +2242,85 @@ static void PlaceToolWindow(bool project) {
     ImGui::SetNextWindowSize(ImVec2(width, project ? exportHeight : animationHeight), cond);
 }
 
-// The Animation window (Topology and Splats), above Project & Export.
+static void HybridControls(MorphSegmentSpec& step, int segment, float now, bool canScrub) {
+    auto& h = step.hybrid;
+    // Both sliders span the same time axis. Clamp crossings, including typed values.
+    auto gate = [&](const char* label, const char* tip, float& value, float lo, float hi) {
+        PropLabel(label, tip);
+        float percent = 100.f * value;
+        char format[48];
+        if (ImGui::CalcItemWidth() > ImGui::CalcTextSize("100.0%  99.99s").x)
+            snprintf(format, sizeof(format), "%%.1f%%%%  %.2fs", value * step.duration);
+        else
+            snprintf(format, sizeof(format), "%%.1f%%%%");
+        ImGui::PushID(label);
+        if (ImGui::SliderFloat("##time", &percent, 0, 100, format, ImGuiSliderFlags_AlwaysClamp))
+            value = std::clamp(percent * 0.01f, lo, hi);
+        ImGui::PopID();
+        UiDebug::Record(std::string("hybrid:") + label, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        ImGui::SetItemTooltip("%s (%.3f s)", tip, value * step.duration);
+    };
+    gate("Detach", "Leave the source mesh at this point in the step", h.detach, 0.f,
+         std::max(0.f, h.reattach - 0.001f));
+    gate("Reattach", "Finish free flight and follow the target mesh", h.reattach,
+         std::min(1.f, h.detach + 0.001f), 1.f);
+
+    ImVec2 start = ImGui::GetCursorScreenPos();
+    float width = std::max(1.f, ImGui::GetContentRegionAvail().x);
+    float height = ImGui::GetFrameHeight();
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    auto band = [&](float left, float right, const char* label, ImU32 color) {
+        if (right <= left) return;
+        float x = start.x + left * width, w = (right - left) * width;
+        draw->AddRectFilled({x, start.y}, {x+w, start.y+height}, color);
+        ImVec2 size = ImGui::CalcTextSize(label);
+        if (w > size.x + 6)
+            draw->AddText({x + (w-size.x)/2, start.y + (height-size.y)/2}, IM_COL32_WHITE, label);
+    };
+    band(0, h.detach, "Source", IM_COL32(40, 98, 135, 255));
+    band(h.detach, h.reattach, "Free", IM_COL32(143, 53, 95, 255));
+    band(h.reattach, 1, "Target", IM_COL32(38, 108, 85, 255));
+    if (now >= 0) {
+        float x = start.x + now * width;
+        draw->AddTriangleFilled({x-5, start.y-2}, {x+5, start.y-2}, {x, start.y+5}, IM_COL32_WHITE);
+        draw->AddTriangleFilled({x-5, start.y+height+2}, {x+5, start.y+height+2}, {x, start.y+height-5}, IM_COL32_WHITE);
+    }
+    ImGui::InvisibleButton("##hybridPhases", {width, height});
+    UiDebug::Record("hybrid:phases", ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+    if (canScrub && ImGui::IsItemActive()) {
+        float u = std::clamp((ImGui::GetIO().MousePos.x - start.x) / width, 0.f, 1.f);
+        auto& timeline = Window::timeline;
+        Window::animator->Seek(glm::mix(timeline.SegmentStart(segment), timeline.SegmentEnd(segment), u));
+    }
+    ImGui::SetItemTooltip("Source attached, free flight, target attached. Drag to scrub the baked step.\nSpread and easing play inside free flight.");
+    const float buttonWidth = std::max(1.f, (width - 2.f * ImGui::GetStyle().ItemSpacing.x) / 3.f);
+    auto flight = [&](HybridFlight option, const char* label, const char* tip) {
+        bool selected = h.flight == option;
+        if (selected) ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(163, 55, 108, 255));
+        if (ImGui::Button(label, {buttonWidth, 0})) h.flight = option;
+        if (selected) ImGui::PopStyleColor();
+        UiDebug::Record(std::string("hybrid:") + label, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        ImGui::SetItemTooltip("%s", tip);
+    };
+    flight(HybridFlight::Direct, "Direct", "Move straight to each matched splat and blend its size and orientation.");
+    ImGui::SameLine();
+    flight(HybridFlight::Fog, "Fog", "Follow the same straight paths with soft, translucent splats in flight.");
+    ImGui::SameLine();
+    flight(HybridFlight::Scatter, "Scatter", "Let splats drift apart as grains, then settle onto the target.");
+    if (h.flight == HybridFlight::Fog) {
+        PropLabel("Fog strength", "Widen and fade splats during flight. Zero looks the same as Direct.");
+        ImGui::SliderFloat("##fog", &h.fogStrength, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SetItemTooltip("Higher values give a wider, more translucent haze. Zero matches Direct.");
+        UiDebug::Record("hybrid:strength", ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+    } else if (h.flight == HybridFlight::Scatter) {
+        PropLabel("Scatter", "How far splats drift and round into grains during free flight. Zero keeps their disk shape.");
+        ImGui::SliderFloat("##scatter", &h.scatter, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+    }
+    PropLabel("Mesh motion", "How much each mesh deforms while attached. Zero holds both endpoints still.");
+    ImGui::SliderFloat("##motion", &h.surfaceMotion, 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+}
+
+// The Animation window, above Project & Export.
 // Visual first: a transport bar and a dope-sheet track, style tiles, an
 // easing curve, an icon toolbar. Explanations live in the tooltips.
 void Window::DrawDirectorGUI() {
@@ -2187,9 +2341,6 @@ void Window::DrawDirectorGUI() {
     const float icon = ImGui::GetFrameHeight() * 1.15f;
     // Topology and Splats both play the whole timeline of shapes
     const MorphTimeline& shown = tl;
-    const int sel = std::clamp(tl.selected, 0, (int)tl.segs.size() - 1);
-    MorphSegmentSpec& seg = tl.segs[sel];
-    MorphStyle& style = seg.style;
 
     // ---- transport ----
     float rowY = ImGui::GetCursorPosY();
@@ -2231,7 +2382,7 @@ void Window::DrawDirectorGUI() {
 
     // ---- the track ----
     TrackResult r;
-    TimelineTrack("##track", shown, baked ? animator->GetProgress() : 0.0f, true, baked, meshNames, r);
+    TimelineTrack("##track", shown, baked ? animator->GetProgress() : 0.0f, true, baked, meshNames, meshPaths, r);
     bool keysChanged = false;
     if (r.seek && baked) animator->Seek(r.progress);
     if (r.selectSeg >= 0) { tl.selected = r.selectSeg; tl.selectedKey = -1; }
@@ -2242,7 +2393,15 @@ void Window::DrawDirectorGUI() {
     if (r.retimeKey >= 0) tl.Retime(r.retimeKey, r.retimeTime);
     if (r.addKey)         { tl.AddKey(tl.keys.back()); keysChanged = true; }
     if (r.deleteKey >= 0) { tl.RemoveKey(r.deleteKey); keysChanged = true; }
-    if (r.shapeKey >= 0)  { tl.SetKey(r.shapeKey, r.shapeMesh); keysChanged = true; }
+    if (r.shapeKey >= 0) {
+        const int current = tl.keys[r.shapeKey];
+        const int next = r.shapeMesh < 0 ? BrowseModel(current) : r.shapeMesh;
+        if (next != current) {
+            g_modelError.clear();
+            tl.SetKey(r.shapeKey, next);
+            keysChanged = true;
+        }
+    }
     if (r.styleSeg >= 0) {
         int s = r.styleSeg;
         tl.ApplyPreset(s, r.styleIndex);
@@ -2250,6 +2409,10 @@ void Window::DrawDirectorGUI() {
     }
 
     // ---- the selected step ----
+    // Take references after track edits, which may reallocate the step array.
+    const int sel = std::clamp(tl.selected, 0, (int)tl.segs.size() - 1);
+    MorphSegmentSpec& seg = tl.segs[sel];
+    MorphStyle& style = seg.style;
     ImGui::Spacing();
     {
         char head[32];
@@ -2262,18 +2425,23 @@ void Window::DrawDirectorGUI() {
         ImGui::SetNextItemWidth(comboW);
         int from = tl.keys[sel], to = tl.keys[sel + 1];
         if (DrawShapeCombo("##from", from)) { tl.SetKey(sel, from); keysChanged = true; }
-        ImGui::SetItemTooltip("The shape this step starts from");
+        ImGui::SetItemTooltip("Start shape\n%s\nChoose Browse... to open a model file.", from > 0 ? meshPaths[from - 1].c_str() : "Gaussian blob");
         ImGui::SameLine();
         ImGui::TextDisabled("->");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(comboW);
         if (DrawShapeCombo("##to", to)) { tl.SetKey(sel + 1, to); keysChanged = true; }
-        ImGui::SetItemTooltip("The shape this step ends on");
+        ImGui::SetItemTooltip("End shape\n%s\nChoose Browse... to open a model file.", to > 0 ? meshPaths[to - 1].c_str() : "Gaussian blob");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(durW);
     }
     ImGui::DragFloat("##dur", &seg.duration, 0.05f, MorphTimeline::kMinStep, 20.0f, "%.1f s");
     ImGui::SetItemTooltip("How long this step takes (drag, or double-click to type)");
+    if (!g_modelError.empty()) ImGui::TextWrapped("%s", g_modelError.c_str());
+    if (renderMode == RenderMode::Hybrid) {
+        auto place = tl.Locate(animator->GetProgress());
+        HybridControls(seg, sel, baked && !stale && place.seg == sel ? place.local : -1.f, baked && !stale && !keysChanged);
+    }
     if (topo && trueMorphActive && sel < (int)g_segResults.size() && !g_segResults[sel].shared) {
         Badge("whole surface", IM_COL32(170, 170, 185, 255),
               "This step changes the shape's topology, so it is rebuilt as one surface\n"
@@ -2281,8 +2449,18 @@ void Window::DrawDirectorGUI() {
               "pins don't apply (they need both shapes to share one mesh).");
     }
 
-    // style tiles
-    {
+    // Leave room for the live attachment controls on smaller or scaled displays.
+    if (renderMode == RenderMode::Hybrid) {
+        PropLabel("Preset", "Apply a motion preset inside free flight. The handoff times stay the same.");
+        if (ImGui::BeginCombo("##flightStyle", style.name.c_str())) {
+            const auto& styles = BuiltinStyles();
+            for (int i = 0; i < int(styles.size()); ++i) {
+                if (ImGui::Selectable(styles[i].name.c_str(), seg.preset == i)) tl.ApplyPreset(sel, i);
+                ImGui::SetItemTooltip("%s", styles[i].hint.c_str());
+            }
+            ImGui::EndCombo();
+        }
+    } else {
         const auto& styles = BuiltinStyles();
         float avail = ImGui::GetContentRegionAvail().x, sp = ImGui::GetStyle().ItemSpacing.x;
         int perRow = (int)styles.size();
@@ -2315,24 +2493,35 @@ void Window::DrawDirectorGUI() {
                         "rolling over the surface from where it begins");
     edited |= ImGui::SliderFloat("##spread", &style.wave, 0.0f, 0.8f, style.wave <= 0.0f ? "all together" : "%.2f");
     if (topo) {
+        if(ImGui::Checkbox("Follow mesh surface", &style.surfaceAware)){edited=true;director.surfaceAware=style.surfaceAware;director.InvalidateDelay();}
+        edited |= ImGui::SliderFloat("Maintain volume", &style.volume,0,1);
+        ImGui::SetItemTooltip("Closed consistently wound meshes only. Baked exports preserve this correction; endpoints stay exact.");
+        edited |= ImGui::SliderFloat("Tangent flow", &style.flow,-1,1);
+        edited |= ImGui::SliderFloat3("Flow direction", &style.flowDirection.x,-1,1);
         PropLabel("Bounce", "Parts overshoot and wobble when they arrive, then settle");
         edited |= ImGui::SliderFloat("##bounce", &style.jiggle, 0.0f, 1.0f, style.jiggle <= 0.0f ? "off" : "%.2f");
         PropLabel("Droop", "The surface sags mid-change, like melting (none at either end)");
         edited |= ImGui::SliderFloat("##droop", &style.sag, 0.0f, 0.6f, style.sag <= 0.0f ? "off" : "%.2f");
-    } else {
+    } else if (renderMode == RenderMode::Splats || seg.hybrid.flight == HybridFlight::Scatter) {
         PropLabel("Clump", "0: every splat flies alone\n1: neighbours travel together as chunks");
         edited |= ImGui::SliderFloat("##clump", &style.cohesion, 0.0f, 1.0f, "%.2f");
         PropLabel("Puff", "How much splats swell while travelling (exact size at both ends)");
         edited |= ImGui::SliderFloat("##puff", &style.midGrow, 0.0f, 1.0f, "%.2f");
     }
-    PropLabel("Easing", "Time (left to right) against how far each part has got.\n"
+    PropLabel("Easing", renderMode == RenderMode::Hybrid && seg.hybrid.flight != HybridFlight::Scatter ?
+                        "Controls travel speed. Direct and Fog stop at the endpoints if a curve overshoots." :
+                        "Time (left to right) against how far each part has got.\n"
                         "Drag the handles; below the dashed 0 line it pulls back first,\n"
                         "above the 1 line it overshoots.");
     {
         float now = -1.0f;   // the playback, as a dot riding the curve
         if (baked && !stale) {
             MorphTimeline::Place place = tl.Locate(animator->GetProgress());
-            if (place.seg == sel) now = place.local;
+            if (place.seg == sel) {
+                now = place.local;
+                if (renderMode == RenderMode::Hybrid)
+                    now = glm::smoothstep(seg.hybrid.detach, seg.hybrid.reattach, now);
+            }
         }
         const auto& base = BuiltinStyles()[std::clamp(seg.basePreset, 0, (int)BuiltinStyles().size() - 1)];
         edited |= EasingEditor("##easing", style.early, style.late, seg.easingLinked, seg.easingEdit,
@@ -2359,6 +2548,7 @@ void Window::DrawDirectorGUI() {
         toolButton("##pin", Icon::Pin, Tool::Pin,
                    "Pin  (P)\nMake a point of the start shape land on a point you choose\n"
                    "on the end shape (e.g. nose -> spout). Bake again to apply.");
+    if(topo) toolButton("##flow",Icon::Brush,Tool::Flow,"Flow brush: click the start surface to assign Flow direction locally");
     ImGui::NewLine();
 
     // the active tool's options, one row
@@ -2374,6 +2564,10 @@ void Window::DrawDirectorGUI() {
                 ImGui::SameLine();
                 if (IconButton("##clrorigin", Icon::Clear, false, "Clear the start point", small)) director.hasOrigin = false;
             }
+            break;
+        case Tool::Flow:
+            ImGui::TextWrapped("Set Flow direction, then click the start surface. Alt-drag orbits. %zu constraints.",style.flowPins.size());
+            if(ImGui::Button("Clear flow constraints")) style.flowPins.clear();
             break;
         case Tool::TimingBrush: {
             int dir = director.brushLater ? 1 : 0;
@@ -2445,14 +2639,16 @@ void Window::DrawDirectorGUI() {
 
 // UI adapters over the headless project/export library.
 static MorphProject CaptureProject() {
-    bool splats=Window::renderMode==RenderMode::Splats;
+    bool splats=UsesSplats();
     if ((!splats && Window::renderMode!=RenderMode::TriangleMorph) || Window::timeline.keys.size()<2)
-        throw std::runtime_error("Choose Topology or Splats mode and source shapes first.");
+        throw std::runtime_error("Choose Topology, Splats or Hybrid and select the source shapes first.");
     for (int key:Window::timeline.keys)
         if (key<=0 || key>int(Window::meshPaths.size())) throw std::runtime_error("Select a source file for every timeline key.");
-    if (!splats && !TimelineBakeable()) throw std::runtime_error("Topology projects require mesh sources.");
+    if (Window::renderMode!=RenderMode::Splats && !TimelineBakeable())
+        throw std::runtime_error("Topology and Hybrid projects require triangle meshes.");
     MorphProject p;
-    p.mode=splats?MorphProject::Mode::Splats:MorphProject::Mode::Topology;
+    p.mode=Window::renderMode==RenderMode::Hybrid ? MorphProject::Mode::Hybrid :
+           splats ? MorphProject::Mode::Splats : MorphProject::Mode::Topology;
     if(splats) p.splats=SplatSettings(0,TimelineSplatCount());
     else p.bake=SegmentSettings(0);
     p.splatAreaPreserve=Window::splatAreaPreserve; p.splatDcOnly=g_exportDcOnly;
@@ -2465,7 +2661,7 @@ static MorphProject CaptureProject() {
     for (int key:Window::timeline.keys) {
         if (!ids.count(key)) {
             std::string id="shape-"+std::to_string(ids.size()+1); ids[key]=id;
-            p.assets.push_back({id,std::filesystem::absolute(Window::meshPaths[key-1]).u8string()});
+            p.assets.push_back({id,std::filesystem::absolute(std::filesystem::u8path(Window::meshPaths[key-1])).u8string()});
         }
         p.keys.push_back(ids.at(key));
     }
@@ -2487,17 +2683,12 @@ bool Window::LoadMorphProject(const std::string& path,std::string& error) {
     if (morphBaking||splatBaking) {error="Wait for the current bake to finish.";return false;}
     MorphProject p;
     if (!::LoadProject(path,p,error)) return false;
-    StopAllMorphs(); renderMode=p.mode==MorphProject::Mode::Splats?RenderMode::Splats:RenderMode::TriangleMorph;
+    g_modelError.clear();
+    StopAllMorphs();
+    renderMode=p.mode==MorphProject::Mode::Hybrid ? RenderMode::Hybrid :
+               p.mode==MorphProject::Mode::Splats ? RenderMode::Splats : RenderMode::TriangleMorph;
     std::unordered_map<std::string,int> ids;
-    for (const auto& asset:p.assets) {
-        int key=0;
-        for (size_t i=0;i<meshPaths.size();++i) {
-            std::error_code ec;
-            if (std::filesystem::equivalent(std::filesystem::u8path(asset.path),meshPaths[i],ec)) {key=int(i)+1;break;}
-        }
-        if (!key) {meshPaths.push_back(asset.path);meshNames.push_back(std::filesystem::u8path(asset.path).filename().u8string());key=int(meshPaths.size());}
-        ids[asset.id]=key;
-    }
+    for (const auto& asset:p.assets) ids[asset.id]=RegisterModel(asset.path);
     timeline.keys.clear();timeline.segs.clear();
     for (const auto& key:p.keys) timeline.keys.push_back(ids.at(key));
     director=MorphDirector();
@@ -2507,12 +2698,14 @@ bool Window::LoadMorphProject(const std::string& path,std::string& error) {
     timeline.selected=p.selected;timeline.selectedKey=-1;
     director.origin=p.origin;director.hasOrigin=p.hasOrigin;
     morphMethod=p.bake.method;sdfResolution=p.bake.sdfResolution;sampleCount=p.bake.sampleCount;
+    spectralWeight=p.bake.spectralWeight;curvatureSampling=p.splats.curvatureSampling;
     fitStiffness=p.bake.fitStiffness;fitCotan=p.bake.fitCotan;morphMixtureK=p.bake.mixtureK;
     sinkhornEps=p.bake.sinkhornEps;posteriorTemp=p.bake.posteriorTemp;sphereMatch=p.bake.sphereMatch;
+    groundBase=p.bake.groundBase; matchOrder=p.bake.matchOrder;
     meshRenderer->diffuseColor=p.bake.fallbackColor*p.bake.fallbackColor;
     g_projectSeed=p.bake.seed;g_exportSampling=p.sampling;g_exportScale=p.exportScale;
     rigidInBetweens=p.sampling.rigid;loopPlayback=p.loop;
-    if(p.mode==MorphProject::Mode::Splats) {
+    if(UsesSplats()) {
         splatCount=p.splats.splatCount; sampleCount=p.splats.sampleCount; mixtureK=p.splats.mixtureK;
         splatSizeMul=p.splats.sizeMul; sinkhornEps=p.splats.sinkhornEps; posteriorTemp=p.splats.posteriorTemp;
         colorMatch=p.splats.colorMatch; plyOptions=p.splats.ply;
@@ -2528,7 +2721,7 @@ bool Window::LoadMorphProject(const std::string& path,std::string& error) {
 
 void Window::DrawProjectGUI() {
     static std::string projectPath="out/morph.gcproject",glbPath="out/morph.glb",splatPath="out/morph.gcsplat";
-    const bool splats=Window::renderMode==RenderMode::Splats;
+    const bool splats=UsesSplats();
     auto& exportPath=splats?splatPath:glbPath;
     struct Notice { std::string text, details; };
     static Notice status;
@@ -2601,10 +2794,13 @@ void Window::DrawProjectGUI() {
     ImGui::InputFloat("##exportscale",&g_exportScale,0,0,"%.3g");
     ImGui::SetItemTooltip("Uniform size multiplier in the exported scene");
     if(splats) {
-        ImGui::Checkbox("Base color only (discard SH)",&g_exportDcOnly);
-        ImGui::SetItemTooltip("Required for captures with view-dependent color. Mesh-generated splats do not need this.");
+        if (renderMode == RenderMode::Splats) {
+            ImGui::Checkbox("Base color only (discard SH)",&g_exportDcOnly);
+            ImGui::SetItemTooltip("Required for captures with view-dependent color. Mesh-generated splats do not need this.");
+        }
         if(!Window::timeline.segs.empty()) {
             double frames=std::ceil(Window::timeline.segs[Window::timeline.selected].duration*g_exportSampling.fps)+1;
+            if (renderMode == RenderMode::Hybrid) frames += 3; // upper estimate including handoffs
             ImGui::TextDisabled("%.1f MiB / 512 MiB limit",(64+frames*(4+56.0*TimelineSplatCount()))/(1024*1024));
             ImGui::SetItemTooltip("Estimated size for the selected step. Lower Advanced > Splats, FPS, or duration to reduce it.\nStart with 5,000 splats for the Godot example (50,000 maximum).");
         }
@@ -2617,7 +2813,7 @@ void Window::DrawProjectGUI() {
                 exportPath=*selected;
                 pending=std::async(std::launch::async,[p,path=*selected] {
                     try {
-                        if(p.mode==MorphProject::Mode::Splats) {
+                        if(p.mode!=MorphProject::Mode::Topology) {
                             auto r=ExportProjectSplats(p,p.selected,path);
                             std::string details=path+"\n"+std::to_string(r.splats)+" splats, "+std::to_string(r.frames)+" frames, "+std::to_string(r.bytes/1024)+" KiB";
                             for(const auto& warning:r.warnings) details+="\n"+warning;
@@ -2651,19 +2847,26 @@ void Window::DrawMainGUI() {
     ImGui::SeparatorText("Mode");
     int modeInt = (int)renderMode;
     bool modeChanged = false;
-    modeChanged |= ImGui::RadioButton("Particles##mode", &modeInt, (int)RenderMode::Particles);
-    ImGui::SetItemTooltip("A point cloud carried from A to B by optimal transport");
-    ImGui::SameLine();
     modeChanged |= ImGui::RadioButton("Topology##mode", &modeInt, (int)RenderMode::TriangleMorph);
     ImGui::SetItemTooltip("One solid surface reshaped from A into B (timeline, styles and tools on the right)");
     ImGui::SameLine();
     modeChanged |= ImGui::RadioButton("Splats##mode", &modeInt, (int)RenderMode::Splats);
     ImGui::SetItemTooltip("Gaussian splats, each matched from A to a spot on B (styles and tools on the right)");
+    ImGui::SameLine();
+    modeChanged |= ImGui::RadioButton("Hybrid##mode", &modeInt, (int)RenderMode::Hybrid);
+    ImGui::SetItemTooltip("Follow the source mesh, fly freely, then follow the target mesh. Set the timing under Animation.");
+    UiDebug::Record("mode:hybrid", ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+    if (ImGui::GetItemRectMax().x + ImGui::CalcTextSize("Particles").x + 2 * ImGui::GetFrameHeight()
+        <= ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x)
+        ImGui::SameLine();
+    modeChanged |= ImGui::RadioButton("Particles##mode", &modeInt, (int)RenderMode::Particles);
+    ImGui::SetItemTooltip("A point cloud carried from A to B by optimal transport");
     if (modeChanged && modeInt != (int)renderMode) {
         renderMode = (RenderMode)modeInt;
         // Switching modes stops any active morph and shows the new mode's
         // preview of the source; user re-clicks Bake.
         StopAllMorphs();
+        director.tool = MorphDirector::Tool::Navigate;
     }
 
     // ---- 2. Shapes ----
@@ -2687,12 +2890,13 @@ void Window::DrawMainGUI() {
         if (DrawShapeCombo("Source (A)", meshIndexA))
             StopAllMorphs();   // show the newly selected source right away
         DrawShapeCombo("Target (B)", meshIndexB);
+        if (!g_modelError.empty()) ImGui::TextWrapped("%s", g_modelError.c_str());
     }
 
     bool hasA = meshIndexA > 0, hasB = meshIndexB > 0;
     bool needsMeshes = renderMode != RenderMode::Particles;
     bool captureOutsideSplats = false;
-    for (int key : renderMode == RenderMode::TriangleMorph ? timeline.keys : std::vector<int>())
+    for (int key : (renderMode == RenderMode::TriangleMorph || renderMode == RenderMode::Hybrid) ? timeline.keys : std::vector<int>())
         if (key > 0 && key <= (int)meshPaths.size() && IsCapture(meshPaths[key - 1])) captureOutsideSplats = true;
     bool allKeys = true;
     for (int key : timeline.keys) allKeys &= key > 0;
@@ -2753,13 +2957,13 @@ void Window::DrawMainGUI() {
     } else if (particles) {
         ImGui::ProgressBar(animator->GetProgress(), ImVec2(-1, 0));   // (the other modes: the Animation window's transport)
     }
-    if (renderMode == RenderMode::Splats && lastBakeMs >= 0.0f && !splatBaking)
+    if (UsesSplats() && lastBakeMs >= 0.0f && !splatBaking)
         HintText(("Last bake: " + std::to_string((int)lastBakeMs) + " ms").c_str());
     if (renderMode == RenderMode::TriangleMorph && !morphStatus.empty() && !morphBaking && !g_segResults.empty()) {
         // how each step was built, one chip each; the full report on hover
         for (size_t k = 0; k < g_segResults.size(); ++k) {
             const TrueMorphResult& r = g_segResults[k];
-            const char* kind = r.shared ? "shared" : r.piecewise ? "piecewise" : "SDF";
+            const char* kind = r.matchedByOrder ? "Direct" : r.shared ? "OT fit" : r.piecewise ? "piecewise" : "SDF";
             ImU32 col = r.shared ? IM_COL32(120, 220, 150, 255) : r.piecewise ? IM_COL32(120, 180, 255, 255)
                                                                               : IM_COL32(170, 170, 185, 255);
             char label[32];
@@ -2786,7 +2990,9 @@ void Window::DrawMainGUI() {
         const char* tier = quality < 0.25f ? "Low" : quality < 0.5f ? "Medium" :
                            quality < 0.75f ? "High" : "Ultra";
         char barText[64];
-        if (custom)
+        if (renderMode == RenderMode::Hybrid)
+            snprintf(barText, sizeof(barText), "%d splats", custom ? splatCount : atBar.splatCount);
+        else if (custom)
             snprintf(barText, sizeof(barText), "Custom");
         else if (renderMode == RenderMode::Splats)
             snprintf(barText, sizeof(barText), "%s - %dk splats", tier, (atBar.splatCount + 500) / 1000);
@@ -2795,7 +3001,11 @@ void Window::DrawMainGUI() {
         else
             snprintf(barText, sizeof(barText), "%s - %d particles", tier, atBar.particleCount);
 
-        ImGui::SetNextItemWidth(ImGui::CalcItemWidth() - ImGui::GetFrameHeight() -
+        const float qualityWidth = renderMode == RenderMode::Hybrid ?
+            ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize("Quality").x -
+                ImGui::GetStyle().ItemSpacing.x - ImGui::GetStyle().ItemInnerSpacing.x :
+            ImGui::CalcItemWidth();
+        ImGui::SetNextItemWidth(qualityWidth - ImGui::GetFrameHeight() -
                                 ImGui::GetStyle().ItemInnerSpacing.x - ImGui::CalcTextSize("Auto").x);
         ImGui::SliderFloat("##quality", &quality, 0.0f, 1.0f, barText, ImGuiSliderFlags_NoInput);
         if (ImGui::IsItemActivated()) autoQuality = false;
@@ -2817,16 +3027,36 @@ void Window::DrawMainGUI() {
         }
 
         // Settings the bar doesn't touch
+        if (renderMode == RenderMode::Hybrid) {
+            ImGui::Checkbox("Rigid mesh motion", &rigidInBetweens);
+            ImGui::SetItemTooltip("Rebake to rotate and stretch attached faces. Multi-part meshes and meshes above 40k faces use linear vertex motion.");
+            if (splatMorphActive) {
+                const auto& h = *g_splatSegs[ActiveSplatSeg()].hybrid;
+                ImGui::TextDisabled("Mesh motion   %s  ->  %s", h.source.rigid.Ready() ? "rigid" : "linear",
+                                    h.target.rigid.Ready() ? "rigid" : "linear");
+            }
+            ImGui::TextDisabled("Edit timing in Animation");
+        }
         if (renderMode == RenderMode::TriangleMorph) {
             ImGui::Checkbox("Surface match", &sphereMatch);
-            ImGui::SetItemTooltip("Closed shapes without holes: match the two surfaces through a\n"
+            ImGui::SetItemTooltip("During OT fitting, match closed shapes without holes through a\n"
                                   "sphere, so the in-between shape can't fold over itself.\n"
                                   "Off: pull one shape onto the other (can fold where they differ).");
             ImGui::SameLine();
             if (ImGui::Checkbox("Rigid motion", &rigidInBetweens)) g_morphShown = MorphShown::None;
             ImGui::SetItemTooltip("Turning parts keep their size mid-morph instead of collapsing\n"
                                   "(each triangle rotates and stretches; solved on the CPU).\n"
-                                  "Off: straight lines per vertex, blended on the GPU.");
+                                  "Off: straight lines per vertex.");
+            ImGui::BeginDisabled(morphMethod == MorphMethod::SDF || morphMethod == MorphMethod::Piecewise);
+            ImGui::Checkbox("Keep base planted", &groundBase);
+            ImGui::SetItemTooltip("Press a shape down or let it rise. Shared steps keep their lowest\n"
+                                  "point at the first key's base height (Y) throughout playback and GLB export.\n"
+                                  "Bake again after changing this setting.");
+            ImGui::Checkbox("Auto-detect vertex matches", &matchOrder);
+            ImGui::SetItemTooltip("Use the original vertices when the welded triangles match in order.\n"
+                                  "Otherwise use OT fitting. Pins and spectral matching also use fitting.\n"
+                                  "Turn off to always fit shared meshes, then bake again.");
+            ImGui::EndDisabled();
         }
         if (renderMode == RenderMode::Splats) {
             ImGui::SeparatorText("Captures (.ply)");
@@ -2864,7 +3094,7 @@ void Window::DrawMainGUI() {
                 int m = (int)morphMethod;
                 if (ImGui::Combo("Method", &m, methods, 4)) morphMethod = (MorphMethod)m;
                 ImGui::SetItemTooltip("%s", morphMethod == MorphMethod::Auto ? "Shared topology if both meshes match, else Piecewise" :
-                         morphMethod == MorphMethod::SharedTopology ? "Fit the denser mesh onto the other" :
+                         morphMethod == MorphMethod::SharedTopology ? "Use a direct vertex match when enabled and available, otherwise fit with OT" :
                          morphMethod == MorphMethod::SDF ? "Distance-field blend: any genus / parts" :
                                                            "A's mesh, then B's, along the SDF path;\n"
                                                            "they switch where a hole opens or parts merge");
@@ -2877,6 +3107,8 @@ void Window::DrawMainGUI() {
                                       "by Sinkhorn (in-between shapes stay closer to A and B).\n"
                                       "Used only as strongly as it can be without folding.");
                 ImGui::Checkbox("Cotan Laplacian", &fitCotan);
+                ImGui::SliderFloat("Spectral matching", &spectralWeight,0,10);
+                ImGui::SetItemTooltip("Intrinsic heat signatures for related meshes; maximum 2048 vertices per mesh. Bypasses spherical matching.");
                 ImGui::SetItemTooltip("Shared topology: weight the shape-keeping term by triangle angles\n"
                                       "(cotan Laplacian) instead of treating every neighbour the same");
                 if (ImGui::SliderInt("SDF Resolution", &sdfResolution, 32, 160)) autoQuality = false;
@@ -2885,8 +3117,12 @@ void Window::DrawMainGUI() {
                 if (ImGui::SliderInt("Splats", &splatCount, 1000, 500000, "%d", ImGuiSliderFlags_Logarithmic))
                     autoQuality = false;
                 ImGui::SliderFloat("Splat Size", &splatSizeMul, 0.3f, 3.0f);
+                ImGui::SliderFloat("Curvature sampling", &curvatureSampling,0,10);
+                ImGui::SetItemTooltip("Mesh sources only: concentrate samples at bends and adjust footprint coverage. Re-bake to apply.");
                 ImGui::Checkbox("Area-preserving splats", &splatAreaPreserve);
-                ImGui::SetItemTooltip("Mid-flight, grow or shrink each splat by how much the OT map\n"
+                ImGui::SetItemTooltip(renderMode == RenderMode::Hybrid ?
+                                      "Size attached splats to follow their triangles. Scatter also follows surface stretch in flight." :
+                                      "Mid-flight, grow or shrink each splat by how much the OT map\n"
                                       "stretches its patch of surface (exact size at both ends)");
                 if (ImGui::SliderInt("Mixture K", &mixtureK, 1, 128)) autoQuality = false;
                 ImGui::SetItemTooltip("Gaussians fitted per shape for the OT map\n1 = original single-Gaussian map");
@@ -2905,15 +3141,19 @@ void Window::DrawMainGUI() {
 
     // ---- 5. Performance ----
     if (ImGui::CollapsingHeader("Performance")) {
-        ImGui::BeginDisabled(!gpuAvailable);
-        if (ImGui::Checkbox("GPU playback", &useGpu)) {
-            g_morphShown = MorphShown::None;   // rebuild the current frame on the other path
-            g_lastSdfT   = -1.0f;
+        if (renderMode == RenderMode::Hybrid) {
+            ImGui::TextDisabled("CPU motion / OpenGL rendering");
+        } else {
+            ImGui::BeginDisabled(!gpuAvailable);
+            if (ImGui::Checkbox("GPU playback", &useGpu)) {
+                g_morphShown = MorphShown::None;   // rebuild the current frame on the other path
+                g_lastSdfT   = -1.0f;
+            }
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip(gpuAvailable
+                ? "On: per-frame morph work runs on the GPU (vertex/compute shaders).\nOff: the CPU path, for comparison."
+                : "Needs OpenGL 4.3 (compute shaders)");
         }
-        ImGui::EndDisabled();
-        ImGui::SetItemTooltip(gpuAvailable
-            ? "On: per-frame morph work runs on the GPU (vertex/compute shaders).\nOff: the CPU path, for comparison."
-            : "Needs OpenGL 4.3 (compute shaders)");
 
         auto ms = [](double v) {
             static char buf[4][32];
@@ -2946,7 +3186,7 @@ void Window::DrawMainGUI() {
             ImGui::Text("Surface      %d verts, %d tris",
                         gpuMesh ? g_gpuSdf->LastVertexCount() : meshRenderer->VertexCount(),
                         gpuMesh ? g_gpuSdf->LastTriangleCount() : meshRenderer->TriangleCount());
-        } else if (renderMode == RenderMode::Splats) {
+        } else if (UsesSplats()) {
             ImGui::Text("Splats       %d", gpuSplats ? (int)splatStart.size() : (int)splatCurrent.size());
         }
 
@@ -3027,7 +3267,7 @@ static void ApplyTool(double x, double y, bool press) {
     if (hit < 0) return;
     glm::vec3 p = g_pickPoints[hit];
     MorphTimeline& tl = Window::timeline;
-    int seg = Window::renderMode == RenderMode::Splats ? 0 : tl.selected;
+    int seg = UsesSplats() && Window::splatMorphActive ? std::clamp(ActiveSplatSeg(), 0, int(tl.segs.size()) - 1) : tl.selected;
     MorphStyle& style = tl.segs[seg].style;
 
     switch (d.tool) {
@@ -3043,6 +3283,14 @@ static void ApplyTool(double x, double y, bool press) {
                 style.name = "Custom";
             }
             break;
+        case MorphDirector::Tool::Flow:
+            if(press && style.flowPins.size()<4096 && !g_sharedStart.empty()) {
+                unsigned nearest=0;for(unsigned i=1;i<g_sharedStart.size();++i)if(Dist2(g_sharedStart[i],p)<Dist2(g_sharedStart[nearest],p))nearest=i;
+                style.flowPins.push_back({g_sharedStart[nearest],style.flowDirection});
+                if(style.flow==0)style.flow=.3f;
+                tl.segs[seg].preset=-1;style.name="Custom";
+            }
+            break;
         case MorphDirector::Tool::TimingBrush: {
             // Sooner / Later; holding Ctrl paints the other way (as in Blender)
             bool later = d.brushLater != ImGui::GetIO().KeyCtrl;
@@ -3051,6 +3299,8 @@ static void ApplyTool(double x, double y, bool press) {
         }
         case MorphDirector::Tool::Pin:
             if (!press || Window::renderMode != RenderMode::TriangleMorph) return;
+            // Pins are fitted before floor alignment, including on a rebake.
+            if (Window::trueMorphActive) p.y -= d.pinWaitingForB ? g_groundShift.y : g_groundShift.x;
             if (!d.pinWaitingForB) {
                 d.pendingA = p;
                 d.pinWaitingForB = true;

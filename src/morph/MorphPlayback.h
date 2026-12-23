@@ -8,6 +8,9 @@ void EvaluateSharedMorph(const std::vector<glm::vec3>& start,
                          const std::vector<glm::vec3>& end,
                          const std::vector<float>& times, float sag,
                          const RigidInterp* rigid, std::vector<glm::vec3>& positions);
+void ApplyGeometryStyle(const std::vector<glm::vec3>& start, const std::vector<glm::vec3>& end,
+    const std::vector<unsigned>& indices, float progress, const MorphStyle& style,
+    std::vector<glm::vec3>& positions);
 std::vector<glm::vec3> MorphNormals(const std::vector<glm::vec3>& positions,
                                   const std::vector<unsigned>& indices);
 

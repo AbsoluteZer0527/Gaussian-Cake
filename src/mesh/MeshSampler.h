@@ -18,7 +18,7 @@ public:
                                           int N,
                                           unsigned int seed,
                                           std::vector<int>& outTriIndices,
-                                          std::vector<glm::vec3>* outBary = nullptr);
+                                          std::vector<glm::vec3>* outBary = nullptr, const std::vector<float>* density = nullptr);
 
     static float TotalArea(const std::vector<Triangle>& triangles);
 

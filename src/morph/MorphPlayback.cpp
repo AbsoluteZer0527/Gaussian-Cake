@@ -1,4 +1,5 @@
 #include "MorphPlayback.h"
+#include "GeometryTools.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -19,6 +20,30 @@ void EvaluateSharedMorph(const std::vector<glm::vec3>& start,
         float t = std::clamp(times[i], 0.0f, 1.0f);
         positions[i].y -= sag * 4.0f * t * (1.0f - t);
     }
+}
+
+void ApplyGeometryStyle(const std::vector<glm::vec3>& a,const std::vector<glm::vec3>& b,
+    const std::vector<unsigned>& indices,float progress,const MorphStyle& style,std::vector<glm::vec3>& p) {
+    float t=std::clamp(progress,0.f,1.f);
+    if(style.flow!=0 && t>0 && t<1) {
+        // Cache the field while scrubbing. Export workers have independent caches.
+        thread_local std::vector<glm::vec3> cachedA,field;
+        thread_local std::vector<unsigned> cachedIndices;
+        thread_local std::vector<std::pair<glm::vec3,glm::vec3>> cachedPins;
+        thread_local glm::vec3 cachedDirection(0);
+        if(cachedA!=a || cachedIndices!=indices || cachedPins!=style.flowPins || cachedDirection!=style.flowDirection) {
+            IndexedMesh mesh{a,indices};auto normals=MeshTopology::VertexNormals(mesh,a);
+            if(style.flowPins.empty()) {field.resize(a.size());for(size_t i=0;i<a.size();++i)field[i]=style.flowDirection-normals[i]*glm::dot(style.flowDirection,normals[i]);}
+            else {std::vector<glm::vec3> constraints(a.size(),glm::vec3(0));
+                for(auto pin:style.flowPins){size_t nearest=0;for(size_t i=1;i<a.size();++i)if(glm::length(a[i]-pin.first)<glm::length(a[nearest]-pin.first))nearest=i;constraints[nearest]=pin.second;}
+                field=GeometryTools::TangentField(mesh,constraints,200);
+            }
+            cachedA=a;cachedIndices=indices;cachedPins=style.flowPins;cachedDirection=style.flowDirection;
+        }
+        for(size_t i=0;i<p.size();++i)p[i]+=16*t*t*(1-t)*(1-t)*style.flow*field[i];
+    }
+    if(style.volume>0 && !GeometryTools::MatchVolume(p,a,b,indices,t,style.volume))
+        throw std::runtime_error("Volume correction requires closed, consistently wound, noncollapsed components");
 }
 
 std::vector<glm::vec3> MorphNormals(const std::vector<glm::vec3>& p, const std::vector<unsigned>& idx) {
@@ -49,6 +74,7 @@ MorphSamples SampleSharedMorph(const TrueMorphResult& b, const MorphSegmentSpec&
         throw std::runtime_error("Animation samples exceed the memory budget; lower FPS or shorten the step");
 
     director.Bind(b.sharedStart, 0, 0);
+    director.SetSurface(b.sharedIndices);director.surfaceAware=seg.style.surfaceAware;
     director.UpdateDelay(seg.style.origin);
     director.Snap(0, seg.style);
     RigidInterp rigid;
@@ -61,6 +87,8 @@ MorphSamples SampleSharedMorph(const TrueMorphResult& b, const MorphSegmentSpec&
         MorphFrame frame; frame.time = float(t);
         EvaluateSharedMorph(b.sharedStart, b.sharedEnd, *times, seg.style.sag,
                             o.rigid ? &rigid : nullptr, frame.positions);
+        ApplyGeometryStyle(b.sharedStart,b.sharedEnd,b.sharedIndices,float(t/seg.duration),seg.style,frame.positions);
+        if (b.floorY) PlaceOnFloor(frame.positions, *b.floorY);
         frame.normals = MorphNormals(frame.positions, result.indices);
         result.frames.push_back(std::move(frame));
     };

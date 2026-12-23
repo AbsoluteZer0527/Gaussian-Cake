@@ -19,6 +19,11 @@ struct MorphStyle {
     float wave = 0.0f;            // 0 = all points leave together, up to 0.8 = a slow wave
     MorphCurve early;             // timing curve of the points the wave reaches first
     MorphCurve late;              // ...and of the last ones (the rest blend between the two)
+    bool surfaceAware = false;
+    float volume = 0.0f;
+    float flow = 0.0f;
+    glm::vec3 flowDirection = glm::vec3(1,0,0);
+    std::vector<std::pair<glm::vec3,glm::vec3>> flowPins; // rest-surface position, tangent constraint
     float sag = 0.0f;             // Topology: mid-flight droop, in shape units
     float jiggle = 0.0f;          // Topology: 0 = arrive exactly, 1 = wobble and settle
     float cohesion = 0.6f;        // Splats: 0 = every splat flies alone, 1 = chunks

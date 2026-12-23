@@ -2,12 +2,11 @@
 #include "Parallel.h"
 #include "MeshSampler.h"
 #include "SplatGenerator.h"
+#include "HybridMorph.h"
 #include "GaussianMixture.h"
 #include "OptimalTransport.h"
 #include "SplatHeat.h"
-#include "OBJLoader.h"
-#include "GltfLoader.h"
-#include "PlyMeshLoader.h"
+#include "ModelFile.h"
 #include "SurfaceQuery.h"
 #include <filesystem>
 #include <future>
@@ -18,32 +17,14 @@
 #include <chrono>
 #include <iostream>
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <unordered_map>
 namespace {
 constexpr int kSplatMax = 500000, kSplatNeighbors = 8;
 constexpr double kWaveSigma = 0.6, kWaveSeedFraction = 0.02;
 double MsSince(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count(); }
-static std::string Extension(const std::string& path) {
-    auto extension = std::filesystem::u8path(path).extension().u8string();
-    std::transform(extension.begin(), extension.end(), extension.begin(),
-                   [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-    return extension;
-}
 static bool IsCapture(const std::string& path) {
-    return Extension(path)==".ply" && !PlyMeshLoader::IsMesh(path);
-}
-
-// Any mesh file (.obj, .glb, .gltf, .ply with faces), with its appearance.
-static bool LoadNormalized(const std::string& path, MeshData& mesh) {
-    auto ext = Extension(path);
-    bool ok = (ext == ".glb" || ext == ".gltf") ? GltfLoader::Load(path, mesh)
-            : (ext == ".ply")                   ? PlyMeshLoader::Load(path, mesh)
-                                                : OBJLoader::Load(path, mesh);
-    if (!ok) return false;
-    OBJLoader::Normalize(mesh.tris);
-    return true;
+    return ModelFile::Extension(path)==".ply" && !PlyMeshLoader::IsMesh(path);
 }
 
 static glm::quat FrameFacing(glm::vec3 n, const glm::quat& ref) {
@@ -100,7 +81,7 @@ static SplatMeshCache* GetMeshCache(const std::string& path, const PlyLoadOption
         c.upUsed   = (int)ply.up;
         return &c;
     }
-    if (c.mesh.tris.empty() && !LoadNormalized(path, c.mesh)) {
+    if (c.mesh.tris.empty() && !ModelFile::LoadNormalized(path, c.mesh)) {
         g_meshCache.erase(path);
         return nullptr;
     }
@@ -164,9 +145,10 @@ static std::vector<Splat> SubsampleSplats(const std::vector<Splat>& splats, int 
 }
 
 // The n splats a shape brings to the bake.
-static std::vector<Splat> BakeSplats(const SplatMeshCache& c, int n, float sizeMul, unsigned int seed) {
+static std::vector<Splat> BakeSplats(const SplatMeshCache& c, int n, float sizeMul, unsigned int seed,
+                                     float curvature, std::vector<SurfaceSample>* bindings) {
     return c.capture ? SubsampleSplats(c.splats, n, sizeMul, seed)
-                     : SplatGenerator::FromMesh(c.mesh, n, sizeMul, seed);
+                     : SplatGenerator::FromMesh(c.mesh, n, sizeMul, seed, curvature, bindings);
 }
 
 // Typical splat radius among the n baked splats; sets the neighbour-search cell size.
@@ -326,14 +308,14 @@ static float MidwayStretch(const glm::quat& rot, const Eigen::Matrix3d& J) {
     return (float)std::clamp(s, 0.5, 2.0);
 }
 
+} // namespace
+
 // A shape's own random seed for turning it into splats (stable per file).
-static unsigned int ShapeSeed(const std::string& path) {
+unsigned int SplatShapeSeed(const std::string& path) {
     unsigned int h = 2166136261u;
     for (char c : std::filesystem::u8path(path).filename().u8string()) h = (h ^ (unsigned char)c) * 16777619u;
     return 42u + h % 100000u;
 }
-
-} // namespace
 
 SplatBakeResult RunSplatBake(const SplatBakeSettings& st, const BakeProgress& progress) {
     int currentStage=0,currentTotal=1;
@@ -343,7 +325,7 @@ SplatBakeResult RunSplatBake(const SplatBakeSettings& st, const BakeProgress& pr
     res.pathA = st.pathA;
     res.pathB = st.pathB;
     res.ply   = st.ply;
-    if (st.splatCount < 1 || st.splatCount > kSplatMax || st.sampleCount < 4 || st.sampleCount > 1000000 ||
+    if (!std::isfinite(st.curvatureSampling)||st.curvatureSampling<0||st.curvatureSampling>10 || st.splatCount < 1 || st.splatCount > kSplatMax || st.sampleCount < 4 || st.sampleCount > 1000000 ||
         st.mixtureK < 1 || st.mixtureK > 128 || st.mixtureK > st.sampleCount ||
         !std::isfinite(st.sizeMul) || st.sizeMul <= 0 || !std::isfinite(st.sinkhornEps) || st.sinkhornEps <= 0 ||
         !std::isfinite(st.posteriorTemp) || st.posteriorTemp <= 0 || !std::isfinite(st.colorMatch) || st.colorMatch < 0 ||
@@ -360,6 +342,10 @@ SplatBakeResult RunSplatBake(const SplatBakeSettings& st, const BakeProgress& pr
     Done(2);
     res.loadMs = MsSince(t0);
     if (!A || !B) { res.status = "Could not load splat source assets"; return res; }
+    if (st.hybrid && (A->capture || B->capture)) {
+        res.status = "Hybrid requires two triangle meshes. Use Splats for captures.";
+        return res;
+    }
     if (A->capture) res.cleanedA = A->splats.size();
     if (B->capture) res.cleanedB = B->splats.size();
 
@@ -372,8 +358,12 @@ SplatBakeResult RunSplatBake(const SplatBakeSettings& st, const BakeProgress& pr
     // Seeds belong to the shape, not to its role: a shape between two steps
     // of a timeline is the same splats at the end of one and the start of the
     // next, so the steps join without a pop
-    std::vector<Splat> splatsA = BakeSplats(*A, count, st.sizeMul, ShapeSeed(st.pathA));
-    std::vector<Splat> splatsB = BakeSplats(*B, count, st.sizeMul, ShapeSeed(st.pathB));
+    auto hybrid = st.hybrid ? std::make_shared<HybridBake>() : nullptr;
+    std::vector<SurfaceSample> targets;
+    auto splatsA = BakeSplats(*A, count, st.sizeMul, SplatShapeSeed(st.pathA), st.curvatureSampling,
+                              hybrid ? &hybrid->source.samples : nullptr);
+    auto splatsB = BakeSplats(*B, count, st.sizeMul, SplatShapeSeed(st.pathB), st.curvatureSampling,
+                              hybrid ? &targets : nullptr);
     const int n = (int)std::min(splatsA.size(), splatsB.size());
     if (n < 1) { res.status="Source has no sampleable surface"; return res; }
     splatsA.resize(n);
@@ -391,8 +381,8 @@ SplatBakeResult RunSplatBake(const SplatBakeSettings& st, const BakeProgress& pr
         for (Splat& s : full) s.scale *= st.sizeMul;
         return full;
     };
-    res.restA = fullCapture(*A, ShapeSeed(st.pathA) + 1u);
-    res.restB = fullCapture(*B, ShapeSeed(st.pathB) + 1u);
+    res.restA = fullCapture(*A, SplatShapeSeed(st.pathA) + 1u);
+    res.restB = fullCapture(*B, SplatShapeSeed(st.pathB) + 1u);
 
     // Mixture fit on surface samples; K = 1 reproduces the original single map
     SetBakeStage(1, 1);
@@ -401,6 +391,12 @@ SplatBakeResult RunSplatBake(const SplatBakeSettings& st, const BakeProgress& pr
 
     SetBakeStage(2, 1);
     MixtureOTMap map = OptimalTransport::ComputeMixture(A->mix, B->mix, st.sinkhornEps, st.posteriorTemp);
+    if (hybrid) {
+        hybrid->source.Build(A->mesh, map, st.rigid);
+        auto reverse = OptimalTransport::ComputeMixture(B->mix, A->mix, st.sinkhornEps, st.posteriorTemp);
+        hybrid->target.Build(B->mesh, reverse, st.rigid);
+        hybrid->target.samples.resize(n);
+    }
     Done(1);
 
     // Coarse: the mixture map sends each A splat roughly where its part of A
@@ -471,9 +467,11 @@ SplatBakeResult RunSplatBake(const SplatBakeSettings& st, const BakeProgress& pr
     res.end.resize(n);
     for (int i = 0; i < n; ++i) {
         Splat e = splatsB[perm[i]];
+        if (hybrid) hybrid->target.samples[i] = targets[perm[i]];
         e.rot = FrameFacing(e.rot * glm::vec3(0, 0, 1), res.start[i].rot);
         res.end[i] = e;
     }
+    res.hybrid = std::move(hybrid);
 
     // Cohesion: smooth each splat's displacement over A by heat flow (DEC:
     // *0 du/dt = -d0^T *1 d0 u on the splats' neighbour graph), one implicit

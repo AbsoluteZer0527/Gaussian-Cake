@@ -10,6 +10,26 @@ struct MorphPin {
     glm::vec3 onB = glm::vec3(0.0f);
 };
 
+enum class HybridFlight { Direct, Fog, Scatter };
+const char* HybridFlightName(HybridFlight flight);
+HybridFlight ParseHybridFlight(const std::string& name);
+
+// Fractions of the linear step clock. Changing style or duration keeps the gates.
+struct HybridSettings {
+    float detach = 0.25f, reattach = 0.75f;
+    float surfaceMotion = 0.75f; // 0 holds both meshes still
+    float scatter = 0.12f;       // peak free-flight offset in normalized model units
+    HybridFlight flight = HybridFlight::Direct;
+    float fogStrength = 0.6f;    // 0 gives the same footprints and opacity as Direct
+
+    bool Valid() const {
+        return 0 <= detach && detach < reattach && reattach <= 1 &&
+               0 <= surfaceMotion && surfaceMotion <= 1 && 0 <= scatter && scatter <= 1 &&
+               0 <= fogStrength && fogStrength <= 1 &&
+               (flight == HybridFlight::Direct || flight == HybridFlight::Fog || flight == HybridFlight::Scatter);
+    }
+};
+
 // One step of the timeline: key k -> key k + 1.
 struct MorphSegmentSpec {
     float duration = 3.0f;      // seconds
@@ -19,6 +39,7 @@ struct MorphSegmentSpec {
     std::vector<MorphPin> pins; // which parts must land where (shared topology only)
     bool easingLinked = true;   // one easing curve for all parts (Lead = Trail)
     int  easingEdit = 0;        // the curve the easing editor's handles move (0 Lead, 1 Trail)
+    HybridSettings hybrid;
 };
 
 // Shapes as keyframes: key 0 -> key 1 -> ... -> key n. Every neighbouring

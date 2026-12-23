@@ -18,6 +18,39 @@ origin, bake settings, and export options. It references the source meshes;
 it does not copy them into the project. Keep those files with your project
 when moving it to another folder or computer.
 
+## Press a shape down
+
+1. In **Topology**, choose the tall pose as the first key and a shorter pose as the second. Start with **Classic** easing.
+2. Under **Settings**, enable **Keep base planted**. Leave **Auto-detect vertex matches** on.
+3. Click **Bake** and scrub the timeline. For a straight path between sculpted poses, turn off **Rigid motion**. To start the motion at the tip, try **Spread from → Top** with a small spread.
+
+Both settings apply to shared-topology steps in preview and GLB export.
+Each input still scales independently to fit the preview. **Keep base planted** aligns
+the lowest Y of each pose to the first key, then shifts each frame vertically to
+keep contact after easing, bounce and geometry effects. The point touching the
+floor can change. The base can spread or move sideways. A stray low vertex can
+set the floor, and uniform vertical droop is canceled by grounding.
+
+**Auto-detect vertex matches** checks each pair independently when you bake.
+
+- **Direct** means both meshes have the same vertex count after welding and the same ordered triangle indices. This works even if UV seams split different numbers of vertices in the two files. Direct matches skip OT and preserve the original corner UVs when the source faces are intact.
+- **OT fit** means the order differs, you added pins, you enabled spectral matching or you turned off automatic detection. The tool aligns the shapes with optimal transport and fits a shared surface. Hover over the step's badge for details.
+
+The check relies on the ordering supplied by the models. It cannot verify that
+symmetrical parts have the same artistic meaning. To force fitting, turn off
+**Auto-detect vertex matches** and bake again. Steps that change topology still
+use the existing Piecewise path in Auto mode.
+
+```powershell
+./build/Release/gc_cli.exe new --a tall.glb --b short.glb --ground-base 1 --rigid 0 --output out/press.gcproject
+./build/Release/gc_cli.exe export out/press.gcproject --output out/press.glb
+```
+
+The project stores these switches in `bake.ground_base` and `bake.match_order`.
+Grounding defaults to off. Automatic matching defaults to on, including when a
+project omits `match_order`. Explicit saved values are respected. Use
+`--match-order 0` with `gc_cli new` or scripted `menv` runs to force fitting.
+
 ## Export a morph
 
 Export controls sit directly below Save and Load in the same window.
@@ -71,10 +104,10 @@ The example has been tested in Godot 4.7.2 with the Compatibility renderer.
 | Part | Exported result |
 |---|---|
 | Motion | Easing, spread, painted timing, droop, bounce, and rigid motion are baked into the animation. |
-| Shape | One fitted mesh is used throughout, including both endpoints. |
+| Shape | One mesh is used throughout, with direct correspondence when mesh order matches and the option is enabled. |
 | Appearance | Starting vertex colors and available base-color textures stay fixed. |
 | Duration | Bounce can add time at the end so the motion settles. |
-| Size | Each input is centered and scaled to a maximum dimension of 2. **Scale** adjusts the result. |
+| Size | Each input is centered and scaled to a maximum dimension of 2 before optional floor alignment. **Scale** adjusts the result. |
 
 The export contains one selected step, not the whole timeline. Endpoint shapes
 may differ slightly from the editor's original meshes. Changing textures,

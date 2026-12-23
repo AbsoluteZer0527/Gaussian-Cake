@@ -13,15 +13,9 @@ struct SideHit {
     int material = -1;       // a textured material, or -1
 };
 
-SideHit LookUp(const SurfaceColor& color, const glm::vec3& p) {
+SideHit SampleCorner(const MeshData& mesh, const Triangle& t, glm::vec3 point, glm::vec3 w) {
     SideHit out;
-    SurfaceBVH::Hit hit = color.Closest(p);
-    if (hit.tri < 0) return out;
-
-    const MeshData& mesh = color.Mesh();
-    const Triangle& t = mesh.tris[hit.tri];
-    glm::vec3 w = Barycentric(hit.point, t.v0, t.v1, t.v2);
-    out.point = hit.point;
+    out.point = point;
     out.uv    = w.x * t.uv0 + w.y * t.uv1 + w.z * t.uv2;
     out.tint  = w.x * t.c0 + w.y * t.c1 + w.z * t.c2;
     if (t.material >= 0 && t.material < (int)mesh.materials.size()) {
@@ -37,11 +31,30 @@ float Longest(float a, float b, float c) { return std::max(a, std::max(b, c)); }
 // Every corner's hit on one side, then the per-triangle checks
 std::vector<SideHit> PullBackSide(const std::vector<glm::vec3>& pos,
                                   const std::vector<unsigned int>& indices,
-                                  const SurfaceColor& color) {
+                                  const SurfaceColor& color, bool matchedByOrder) {
     const int corners = (int)indices.size();
     const int faces = corners / 3;
     std::vector<SideHit> hits(corners);
-    ParallelFor(corners, [&](int c) { hits[c] = LookUp(color, pos[indices[c]]); });
+    const MeshData& mesh = color.Mesh();
+    if (matchedByOrder && mesh.tris.size() == size_t(faces)) {
+        // Winding repair can permute corners. If welding or hole repair
+        // changed the source faces, fall through to the usual projection.
+        int c = 0;
+        for (; c < corners; ++c) {
+            const Triangle& t = mesh.tris[c / 3];
+            glm::vec3 p = pos[indices[c]];
+            glm::vec3 w(p == t.v0, p == t.v1, p == t.v2);
+            if (w.x + w.y + w.z != 1) break;
+            hits[c] = SampleCorner(mesh, t, p, w);
+        }
+        if (c == corners) return hits;
+    }
+    ParallelFor(corners, [&](int c) {
+        auto hit = color.Closest(pos[indices[c]]);
+        if (hit.tri < 0) { hits[c] = SideHit{}; return; }
+        const Triangle& t = mesh.tris[hit.tri];
+        hits[c] = SampleCorner(mesh, t, hit.point, Barycentric(hit.point, t.v0, t.v1, t.v2));
+    });
 
     // How stretched each triangle is in uv: its longest uv edge over its longest
     // edge on the surface. Inside one texture island that's about the same
@@ -88,9 +101,10 @@ std::vector<SideHit> PullBackSide(const std::vector<glm::vec3>& pos,
 std::vector<CornerUV> PullBackCorners(const std::vector<glm::vec3>& startPositions,
                                       const std::vector<glm::vec3>& endPositions,
                                       const std::vector<unsigned int>& indices,
-                                      const SurfaceColor& colorA, const SurfaceColor& colorB) {
-    std::vector<SideHit> a = PullBackSide(startPositions, indices, colorA);
-    std::vector<SideHit> b = PullBackSide(endPositions, indices, colorB);
+                                      const SurfaceColor& colorA, const SurfaceColor& colorB,
+                                      bool matchedByOrder) {
+    std::vector<SideHit> a = PullBackSide(startPositions, indices, colorA, matchedByOrder);
+    std::vector<SideHit> b = PullBackSide(endPositions, indices, colorB, matchedByOrder);
     std::vector<CornerUV> out(indices.size());
     for (size_t c = 0; c < indices.size(); ++c) {
         out[c].uvA   = a[c].uv;
